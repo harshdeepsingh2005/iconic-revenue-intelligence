@@ -13,6 +13,12 @@ import {
   estimateTravelTimesProxy,
   haversineKm,
 } from '../demand/geo';
+import {
+  fitGradientBoostedTrees,
+  fitRandomForest,
+  predictGradientBoosted,
+  predictRandomForest,
+} from './trees';
 
 describe('ML Math, Geo Relevance & Constrained Shadow Optimiser', () => {
   it('fits Ridge regression and improves MAE over naive baseline on synthetic linear data', () => {
@@ -89,6 +95,57 @@ describe('ML Math, Geo Relevance & Constrained Shadow Optimiser', () => {
     expect(out.shadowRate).toBeGreaterThanOrEqual(85);
     expect(out.shadowRate).toBeLessThanOrEqual(115);
     expect(out.shadowRate % 5).toBe(0);
+  });
+
+  it('trains deterministic Random Forest and Second-Order GBDT models accurately', () => {
+    const X: number[][] = [];
+    const yReg: number[] = [];
+    const yBin: number[] = [];
+    for (let i = 0; i < 140; i++) {
+      const a = (i % 10) * 20 + 60;
+      const b = i % 3 === 0 ? 1 : 0;
+      X.push([a, b, i % 7]);
+      yReg.push(a + b * 45);
+      yBin.push(a + b * 45 >= 170 ? 1 : 0);
+    }
+
+    const rf = fitRandomForest(X.slice(0, 110), yReg.slice(0, 110), ['a', 'b', 'c'], {
+      task: 'regression',
+      nTrees: 30,
+      maxDepth: 5,
+      minSamplesLeaf: 3,
+      seed: 12,
+    });
+    const rfPreds = X.slice(110).map((r) => predictRandomForest(rf, r));
+    const rfMet = computeRegressionMetrics(yReg.slice(110), rfPreds);
+    expect(rfMet.mae).toBeLessThan(25);
+
+    const gbdtReg = fitGradientBoostedTrees(X.slice(0, 110), yReg.slice(0, 110), ['a', 'b', 'c'], {
+      task: 'regression',
+      nEstimators: 40,
+      learningRate: 0.12,
+      maxDepth: 3,
+      minSamplesLeaf: 4,
+      l2Leaf: 2,
+      seed: 12,
+    });
+    const gbdtRegPreds = X.slice(110).map((r) => predictGradientBoosted(gbdtReg, r));
+    const gbdtRegMet = computeRegressionMetrics(yReg.slice(110), gbdtRegPreds);
+    expect(gbdtRegMet.mae).toBeLessThan(12);
+
+    const gbdt = fitGradientBoostedTrees(X.slice(0, 110), yBin.slice(0, 110), ['a', 'b', 'c'], {
+      task: 'binary',
+      nEstimators: 30,
+      learningRate: 0.15,
+      maxDepth: 3,
+      minSamplesLeaf: 4,
+      l2Leaf: 2,
+      seed: 12,
+    });
+    const gbdtProbs = X.slice(110).map((r) => predictGradientBoosted(gbdt, r));
+    const gbdtMet = computeBinaryMetrics(yBin.slice(110), gbdtProbs);
+    expect(gbdtMet.accuracy).toBeGreaterThanOrEqual(0.9);
+    expect(gbdtMet.brierScore).toBeLessThan(0.12);
   });
 });
 

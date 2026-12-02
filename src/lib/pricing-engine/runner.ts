@@ -69,7 +69,7 @@ export async function runPricingEngine(options?: {
   });
 
   try {
-    const [properties, holidays, snapshots, reservations, blockedDates, analytics, lastBackfill, mlSuite, holidayImpact] =
+    const [properties, holidays, snapshots, reservations, blockedDates, analytics, lastBackfill, mlSuite, holidayImpact, relLinks] =
       await Promise.all([
         db.property.findMany({
           where: scopedIds ? { id: { in: scopedIds } } : { status: 'Active' },
@@ -104,7 +104,16 @@ export async function runPricingEngine(options?: {
         db.systemConfig.findUnique({ where: { key: 'lastBackfillAt' } }),
         loadActiveMlSuite(),
         db.eventImpactEstimate.findUnique({ where: { scopeKey: 'portfolio::uk_bank_holiday' } }),
+        db.propertyLocationRelevance.findMany({ where: { targetType: 'attraction' } }),
       ]);
+
+    const attractionScoreMap = new Map<string, number>();
+    for (const l of relLinks) {
+      attractionScoreMap.set(
+        l.propertyId,
+        Math.max(attractionScoreMap.get(l.propertyId) || 0, l.relevanceScore)
+      );
+    }
 
     const holidayMap = new Map(holidays.map((h) => [h.date, h.title]));
     const occupiedMap = expandOccupiedDates(reservations, blockedDates);
@@ -184,7 +193,14 @@ export async function runPricingEngine(options?: {
           changePct <= (policy?.autoApproveMaxChangePct ?? 10) &&
           !manualOverrides[stayDate];
 
-        const hasTrainedMl = Boolean(mlSuite.adrModel || mlSuite.cancelModel || mlSuite.occModel);
+        const hasTrainedMl = Boolean(
+          mlSuite.adrModels?.length ||
+            mlSuite.cancelModels?.length ||
+            mlSuite.occModels?.length ||
+            mlSuite.adrModel ||
+            mlSuite.cancelModel ||
+            mlSuite.occModel
+        );
         const propStat = analytics.byProperty.find((bp) => bp.id === property.id);
         const histOccPct = propStat ? Math.round((propStat.next30OccupiedNights / 30) * 100) : analytics.next30DaysOccupancyPct;
         const holidayTitle = holidayMap.get(stayDate) ?? null;
@@ -204,6 +220,7 @@ export async function runPricingEngine(options?: {
               isBankHoliday: Boolean(holidayTitle),
               histPropertyOccPct: histOccPct,
               eventImpactLiftPct: eventLiftPct,
+              attractionScore: attractionScoreMap.get(property.id) ?? 0.35,
               suite: mlSuite,
             })
           : null;

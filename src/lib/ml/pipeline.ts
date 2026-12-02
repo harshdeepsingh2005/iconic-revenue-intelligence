@@ -9,27 +9,42 @@ import {
   predictRidge,
   RidgeModelArtifact,
 } from './math';
+import {
+  fitGradientBoostedTrees,
+  fitRandomForest,
+  GradientBoostedArtifact,
+  predictGradientBoosted,
+  predictRandomForest,
+  RandomForestArtifact,
+} from './trees';
 
 export const ML_FEATURE_SCHEMA = [
   'baseRate',
   'bedrooms',
   'leadTimeDays',
+  'nights',
+  'numberOfGuests',
   'isWeekend',
   'isBankHoliday',
   'sinMonth',
   'cosMonth',
   'isBookingCom',
   'isAirbnb',
+  'attractionScore',
 ];
 
 export const OCCUPANCY_FEATURE_SCHEMA = [
   'baseRate',
   'bedrooms',
   'isWeekend',
+  'isFriday',
+  'isSaturday',
   'isBankHoliday',
   'sinMonth',
   'cosMonth',
-  'histPropertyOccPct',
+  'causalTrailing7dOccPct',
+  'causalTrailing28dOccPct',
+  'attractionScore',
 ];
 
 function toDateStr(d: Date): string {
@@ -51,10 +66,13 @@ function encodeStayFeatures(params: {
   baseRate: number;
   bedrooms: number;
   leadTimeDays: number;
+  nights?: number;
+  numberOfGuests?: number;
   dow: number;
   month: number;
   isBankHoliday: boolean;
   source: string;
+  attractionScore?: number;
 }): number[] {
   const angle = (2 * Math.PI * (params.month - 1)) / 12;
   const s = params.source.toLowerCase();
@@ -62,12 +80,15 @@ function encodeStayFeatures(params: {
     params.baseRate,
     params.bedrooms,
     Math.max(0, Math.min(365, params.leadTimeDays)),
+    Math.max(1, Math.min(30, params.nights ?? 2)),
+    Math.max(1, Math.min(16, params.numberOfGuests ?? Math.max(2, params.bedrooms * 2))),
     params.dow === 5 || params.dow === 6 ? 1 : 0,
     params.isBankHoliday ? 1 : 0,
     Math.sin(angle),
     Math.cos(angle),
     s.includes('booking') ? 1 : 0,
     s.includes('airbnb') ? 1 : 0,
+    params.attractionScore ?? 0.35,
   ];
 }
 
@@ -77,57 +98,123 @@ function encodeOccFeatures(params: {
   dow: number;
   month: number;
   isBankHoliday: boolean;
-  histPropertyOccPct: number;
+  causal7dOccPct: number;
+  causal28dOccPct: number;
+  attractionScore?: number;
 }): number[] {
   const angle = (2 * Math.PI * (params.month - 1)) / 12;
   return [
     params.baseRate,
     params.bedrooms,
     params.dow === 5 || params.dow === 6 ? 1 : 0,
+    params.dow === 5 ? 1 : 0,
+    params.dow === 6 ? 1 : 0,
     params.isBankHoliday ? 1 : 0,
     Math.sin(angle),
     Math.cos(angle),
-    params.histPropertyOccPct,
+    params.causal7dOccPct,
+    params.causal28dOccPct,
+    params.attractionScore ?? 0.35,
   ];
+}
+
+type StoredModelUnion = RidgeModelArtifact | LogisticModelArtifact | RandomForestArtifact | GradientBoostedArtifact;
+
+function inferStoredModel(
+  family: string,
+  artifact: StoredModelUnion | null,
+  x: number[]
+): number | null {
+  if (!artifact) return null;
+  if (family === 'RidgeRegression') return predictRidge(artifact as RidgeModelArtifact, x);
+  if (family === 'LogisticRegression') return predictLogisticProb(artifact as LogisticModelArtifact, x);
+  if (family === 'RandomForest') return predictRandomForest(artifact as RandomForestArtifact, x);
+  if (family === 'GradientBoostedTrees') return predictGradientBoosted(artifact as GradientBoostedArtifact, x);
+  return null;
+}
+
+export interface TrainedModelEntry {
+  family: string;
+  version: string;
+  artifact: StoredModelUnion;
 }
 
 export interface TrainedMlSuite {
   adrModel: RidgeModelArtifact | null;
   cancelModel: LogisticModelArtifact | null;
   occModel: LogisticModelArtifact | null;
+  adrModels?: TrainedModelEntry[];
+  cancelModels?: TrainedModelEntry[];
+  occModels?: TrainedModelEntry[];
   versionTag: string;
 }
 
 export async function loadActiveMlSuite(): Promise<TrainedMlSuite> {
   const models = await db.modelVersion.findMany({
     where: { deploymentStatus: { in: ['Active', 'Shadow'] } },
-    orderBy: { createdAt: 'desc' },
+    orderBy: [{ deploymentStatus: 'asc' }, { createdAt: 'desc' }], // 'Active' sorts before 'Shadow'
   });
 
-  const pick = (metric: string) =>
-    models.find((m) => m.targetMetric === metric && m.deploymentStatus === 'Active') ||
-    models.find((m) => m.targetMetric === metric && m.deploymentStatus === 'Shadow') ||
-    null;
-
-  const adrRow = pick('adr_demand');
-  const cancelRow = pick('cancellation_prob');
-  const occRow = pick('occupancy_prob');
-
-  const parseArtifact = <T>(row: typeof adrRow): T | null => {
-    if (!row) return null;
-    try {
-      return JSON.parse(row.artifactJson) as T;
-    } catch {
-      return null;
+  const collect = (metric: string): TrainedModelEntry[] => {
+    const activeFirst = [
+      ...models.filter((m) => m.targetMetric === metric && m.deploymentStatus === 'Active'),
+      ...models.filter((m) => m.targetMetric === metric && m.deploymentStatus === 'Shadow'),
+    ];
+    const seen = new Set<string>();
+    const out: TrainedModelEntry[] = [];
+    for (const row of activeFirst) {
+      if (seen.has(row.modelFamily)) continue;
+      seen.add(row.modelFamily);
+      try {
+        out.push({
+          family: row.modelFamily,
+          version: row.version,
+          artifact: JSON.parse(row.artifactJson) as StoredModelUnion,
+        });
+      } catch {}
     }
+    return out;
   };
+
+  const adrModels = collect('adr_demand');
+  const cancelModels = collect('cancellation_prob');
+  const occModels = collect('occupancy_prob');
+
+  const legacyPick = <T>(entries: TrainedModelEntry[], family: string): T | null =>
+    (entries.find((e) => e.family === family)?.artifact as T | undefined) ?? null;
 
   return {
-    adrModel: parseArtifact<RidgeModelArtifact>(adrRow),
-    cancelModel: parseArtifact<LogisticModelArtifact>(cancelRow),
-    occModel: parseArtifact<LogisticModelArtifact>(occRow),
-    versionTag: adrRow?.version || cancelRow?.version || occRow?.version || 'none',
+    adrModel: legacyPick<RidgeModelArtifact>(adrModels, 'RidgeRegression'),
+    cancelModel: legacyPick<LogisticModelArtifact>(cancelModels, 'LogisticRegression'),
+    occModel: legacyPick<LogisticModelArtifact>(occModels, 'LogisticRegression'),
+    adrModels,
+    cancelModels,
+    occModels,
+    versionTag:
+      adrModels[0]?.version || cancelModels[0]?.version || occModels[0]?.version || 'none',
   };
+}
+
+function ensemblePredict(
+  entries: TrainedModelEntry[] | undefined,
+  x: number[],
+  fallback: () => number,
+  clampRange?: [number, number]
+): number {
+  if (!entries || entries.length === 0) return fallback();
+  // Prefer Active primary model with light blend across available ensemble models
+  const preds: number[] = [];
+  for (const e of entries) {
+    const val = inferStoredModel(e.family, e.artifact, x);
+    if (val !== null && Number.isFinite(val)) preds.push(val);
+  }
+  if (preds.length === 0) return fallback();
+  // Weight primary (index 0, Active if present) 60% and average peers 40%
+  const primary = preds[0];
+  const restMean = preds.length > 1 ? preds.slice(1).reduce((a, b) => a + b, 0) / (preds.length - 1) : primary;
+  const blended = preds.length > 1 ? 0.6 * primary + 0.4 * restMean : primary;
+  if (clampRange) return Math.max(clampRange[0], Math.min(clampRange[1], blended));
+  return blended;
 }
 
 /**
@@ -148,6 +235,7 @@ export function optimiseRateConstrained(params: {
   isBankHoliday: boolean;
   histPropertyOccPct: number;
   eventImpactLiftPct: number;
+  attractionScore?: number;
   suite: TrainedMlSuite;
 }): {
   shadowRate: number;
@@ -179,10 +267,17 @@ export function optimiseRateConstrained(params: {
     month,
     isBankHoliday: params.isBankHoliday,
     source: 'booking',
+    attractionScore: params.attractionScore,
   });
-  const basePredictedAdr = params.suite.adrModel
-    ? Math.max(params.minFloorRate, predictRidge(params.suite.adrModel, adrX))
-    : params.baseRate;
+  const basePredictedAdr = ensemblePredict(
+    params.suite.adrModels,
+    adrX,
+    () =>
+      params.suite.adrModel
+        ? Math.max(params.minFloorRate, predictRidge(params.suite.adrModel, adrX))
+        : params.baseRate,
+    [params.minFloorRate, params.maxCeilingRate]
+  );
 
   const eventMult = 1 + Math.max(-0.15, Math.min(0.25, params.eventImpactLiftPct / 100));
   const referenceRate = basePredictedAdr * eventMult;
@@ -195,10 +290,17 @@ export function optimiseRateConstrained(params: {
     month,
     isBankHoliday: params.isBankHoliday,
     source: 'booking',
+    attractionScore: params.attractionScore,
   });
-  const cancelProb = params.suite.cancelModel
-    ? predictLogisticProb(params.suite.cancelModel, cancelX)
-    : 0.35;
+  const cancelProb = ensemblePredict(
+    params.suite.cancelModels,
+    cancelX,
+    () =>
+      params.suite.cancelModel
+        ? predictLogisticProb(params.suite.cancelModel, cancelX)
+        : 0.35,
+    [0.02, 0.95]
+  );
 
   const occX = encodeOccFeatures({
     baseRate: referenceRate,
@@ -206,13 +308,20 @@ export function optimiseRateConstrained(params: {
     dow,
     month,
     isBankHoliday: params.isBankHoliday,
-    histPropertyOccPct: params.histPropertyOccPct,
+    causal7dOccPct: params.histPropertyOccPct,
+    causal28dOccPct: params.histPropertyOccPct,
+    attractionScore: params.attractionScore,
   });
-  const baseOccProb = params.suite.occModel
-    ? predictLogisticProb(params.suite.occModel, occX)
-    : Math.max(0.2, Math.min(0.85, params.histPropertyOccPct / 100));
+  const baseOccProb = ensemblePredict(
+    params.suite.occModels,
+    occX,
+    () =>
+      params.suite.occModel
+        ? predictLogisticProb(params.suite.occModel, occX)
+        : Math.max(0.2, Math.min(0.85, params.histPropertyOccPct / 100)),
+    [0.05, 0.96]
+  );
 
-  // Constant-elasticity demand sensitivity around predicted equilibrium ADR (conservative elasticity -0.85)
   const elasticity = -0.85;
   let bestRate = Math.round(referenceRate / step) * step;
   bestRate = Math.max(low, Math.min(high, bestRate));
@@ -241,26 +350,34 @@ export function optimiseRateConstrained(params: {
 }
 
 /**
- * Trains & evaluates all 5 model families chronologically (70/15/15 split, NO random splitting):
- * 1) Ridge Regression (ADR / price-demand)
- * 2) Logistic Regression (Cancellation probability & Daily occupancy probability)
- * 3) Horizon Forecasting (7/14/30/60d seasonal day-of-week projections + MAE/RMSE backtest)
- * 4) Empirical Event-Impact Estimation (holiday vs non-holiday historical difference-in-means)
- * All persisted with real metrics into ModelVersion, EventImpactEstimate & ForecastRun.
+ * Trains & evaluates ALL baseline + advanced ML model families chronologically (70/15/15 split):
+ * - ADR / Demand: Ridge + Random Forest + Gradient Boosted Trees
+ * - Cancellation Probability: Logistic + GBDT (Binomial Deviance)
+ * - Nightly Occupancy: Logistic + Random Forest + GBDT (Binomial Deviance) with causal trailing momentum & POI relevance
+ * - Multi-Horizon Forecast: SARIMAX-style AR(1,7,14) + Exogenous Seasonal/DOW/Holiday Forecaster
+ * - Event-Impact Estimation: Empirical difference-in-means
+ * Note: Never calls PMS/OTA publishing; `activatePassing` promotes winning models to `Active` in-app inference only.
  */
-export async function trainAndBacktestAllModels() {
+export async function trainAndBacktestAllModels(options?: { activatePassing?: boolean }) {
+  const activatePassing = options?.activatePassing ?? true;
   const versionStamp = `ml-${new Date().toISOString().slice(0, 10)}`;
-  const [properties, reservations, holidays] = await Promise.all([
+  const [properties, reservations, holidays, attractionLinks] = await Promise.all([
     db.property.findMany({ orderBy: { id: 'asc' } }),
     db.reservation.findMany({ orderBy: { checkInDate: 'asc' } }),
     db.ukBankHoliday.findMany(),
+    db.propertyLocationRelevance.findMany({ where: { targetType: 'attraction' } }),
   ]);
 
   const propMap = new Map(properties.map((p) => [p.id, p]));
   const holidaySet = new Set(holidays.map((h) => h.date));
-  const holidayTitleMap = new Map(holidays.map((h) => [h.date, h.title]));
+  const attractionScoreMap = new Map<string, number>();
+  for (const l of attractionLinks) {
+    attractionScoreMap.set(
+      l.propertyId,
+      Math.max(attractionScoreMap.get(l.propertyId) || 0, l.relevanceScore)
+    );
+  }
 
-  // Only train on historical stays up to today (strict temporal integrity)
   const now = new Date();
   const todayStr = toDateStr(now);
   const pastRes = reservations.filter(
@@ -271,7 +388,11 @@ export async function trainAndBacktestAllModels() {
     throw new Error('Insufficient historical reservations (<40) for chronological ML training.');
   }
 
-  // 1. Dataset prep sorted chronologically by checkInDate
+  // Clear older duplicate candidate versions so registry tracks one clean suite per training cycle
+  await db.forecastRun.deleteMany({});
+  await db.modelVersion.deleteMany({});
+
+  // 1. Booking-level chronological rows (for ADR Regression & Cancellation Prediction)
   const bookingRows = pastRes
     .map((r) => {
       const prop = propMap.get(r.propertyId);
@@ -292,10 +413,13 @@ export async function trainAndBacktestAllModels() {
           baseRate: prop.baseRate,
           bedrooms: prop.bedrooms,
           leadTimeDays: lead,
+          nights: r.nights,
+          numberOfGuests: r.numberOfGuests,
           dow: r.checkInDate.getUTCDay(),
           month: r.checkInDate.getUTCMonth() + 1,
           isBankHoliday: holidaySet.has(checkInStr),
           source: r.source,
+          attractionScore: attractionScoreMap.get(prop.id) ?? 0.35,
         }),
       };
     })
@@ -303,94 +427,108 @@ export async function trainAndBacktestAllModels() {
 
   const splits = splitChronological(bookingRows);
 
-  // --- Model 1: Ridge Regression (Realized Nightly ADR on non-cancelled stays) ---
+  // --- A. ADR / Demand Models (Ridge + Random Forest + Gradient Boosted Trees) ---
   const trainAdr = splits.train.filter((r) => r.cancelled === 0);
   const testAdr = splits.test.filter((r) => r.cancelled === 0);
-  const ridgeArtifact = fitRidgeRegression(
-    trainAdr.map((r) => r.x),
-    trainAdr.map((r) => r.nightlyAdr),
-    8.0
-  );
-  const adrPreds = testAdr.map((r) => Math.max(25, predictRidge(ridgeArtifact, r.x)));
-  const adrBaselinePreds = testAdr.map((r) => r.baseRate);
-  const adrMetrics = computeRegressionMetrics(
-    testAdr.map((r) => r.nightlyAdr),
-    adrPreds
-  );
-  const adrBaselineMetrics = computeRegressionMetrics(
-    testAdr.map((r) => r.nightlyAdr),
-    adrBaselinePreds
-  );
+  const adrTrainX = trainAdr.map((r) => r.x);
+  const adrTrainY = trainAdr.map((r) => r.nightlyAdr);
+  const adrTestX = testAdr.map((r) => r.x);
+  const adrTestY = testAdr.map((r) => r.nightlyAdr);
+  const adrBaselineMetrics = computeRegressionMetrics(adrTestY, testAdr.map((r) => r.baseRate));
 
-  const adrModelRecord = await db.modelVersion.create({
-    data: {
-      name: 'Iconic Ridge ADR & Demand Regressor',
-      modelFamily: 'RidgeRegression',
-      version: `${versionStamp}-ridge`,
-      targetMetric: 'adr_demand',
-      trainWindowStart: splits.train[0]?.checkInStr || todayStr,
-      trainWindowEnd: splits.train[splits.train.length - 1]?.checkInStr || todayStr,
-      valWindowStart: splits.val[0]?.checkInStr || todayStr,
-      valWindowEnd: splits.val[splits.val.length - 1]?.checkInStr || todayStr,
-      testWindowStart: splits.test[0]?.checkInStr || todayStr,
-      testWindowEnd: splits.test[splits.test.length - 1]?.checkInStr || todayStr,
-      sampleCount: trainAdr.length + testAdr.length,
-      featureSchemaJson: JSON.stringify(ML_FEATURE_SCHEMA),
-      artifactJson: JSON.stringify(ridgeArtifact),
-      metricsJson: JSON.stringify(adrMetrics),
-      baselineMetricsJson: JSON.stringify(adrBaselineMetrics),
-      deploymentStatus: 'Shadow',
-      notes: 'Chronological 70/15/15 split vs Property.baseRate naive baseline.',
-    },
-  });
+  const ridgeAdr = fitRidgeRegression(adrTrainX, adrTrainY, 8.0);
+  const ridgeAdrMetrics = computeRegressionMetrics(adrTestY, adrTestX.map((x) => Math.max(25, predictRidge(ridgeAdr, x))));
 
-  // --- Model 2a: Logistic Regression (Cancellation Probability) ---
-  const cancelModelArtifact = fitLogisticRegression(
-    splits.train.map((r) => r.x),
-    splits.train.map((r) => r.cancelled),
-    { lambda: 3.0, lr: 0.2, epochs: 220 }
-  );
-  const cancelPreds = splits.test.map((r) => predictLogisticProb(cancelModelArtifact, r.x));
-  const trainMeanCancel =
-    splits.train.reduce((acc, r) => acc + r.cancelled, 0) / Math.max(1, splits.train.length);
-  const cancelMetrics = computeBinaryMetrics(
-    splits.test.map((r) => r.cancelled),
-    cancelPreds
-  );
-  const cancelBaselineMetrics = computeBinaryMetrics(
-    splits.test.map((r) => r.cancelled),
-    splits.test.map(() => trainMeanCancel)
-  );
+  const rfAdr = fitRandomForest(adrTrainX, adrTrainY, ML_FEATURE_SCHEMA, { task: 'regression', nTrees: 24, maxDepth: 5, minSamplesLeaf: 10, seed: 101 });
+  const rfAdrMetrics = computeRegressionMetrics(adrTestY, adrTestX.map((x) => Math.max(25, predictRandomForest(rfAdr, x))));
 
-  await db.modelVersion.create({
-    data: {
-      name: 'Iconic Cancellation Risk Classifier',
-      modelFamily: 'LogisticRegression',
-      version: `${versionStamp}-cancel`,
-      targetMetric: 'cancellation_prob',
-      trainWindowStart: splits.train[0]?.checkInStr || todayStr,
-      trainWindowEnd: splits.train[splits.train.length - 1]?.checkInStr || todayStr,
-      valWindowStart: splits.val[0]?.checkInStr || todayStr,
-      valWindowEnd: splits.val[splits.val.length - 1]?.checkInStr || todayStr,
-      testWindowStart: splits.test[0]?.checkInStr || todayStr,
-      testWindowEnd: splits.test[splits.test.length - 1]?.checkInStr || todayStr,
-      sampleCount: bookingRows.length,
-      featureSchemaJson: JSON.stringify(ML_FEATURE_SCHEMA),
-      artifactJson: JSON.stringify(cancelModelArtifact),
-      metricsJson: JSON.stringify(cancelMetrics),
-      baselineMetricsJson: JSON.stringify(cancelBaselineMetrics),
-      deploymentStatus: 'Shadow',
-      notes: 'L2 Logistic classifier evaluated against trailing portfolio cancellation prior.',
-    },
-  });
+  const gbdtAdr = fitGradientBoostedTrees(adrTrainX, adrTrainY, ML_FEATURE_SCHEMA, { task: 'regression', nEstimators: 35, learningRate: 0.08, maxDepth: 3, minSamplesLeaf: 12, l2Leaf: 8, seed: 202 });
+  const gbdtAdrMetrics = computeRegressionMetrics(adrTestY, adrTestX.map((x) => Math.max(25, predictGradientBoosted(gbdtAdr, x))));
 
-  // --- Model 2b: Property×Night Occupancy Classifier & Daily Time-Series Backtest ---
+  const adrCandidates = [
+    { name: 'Iconic Ridge ADR & Demand Regressor', family: 'RidgeRegression', suffix: 'ridge', artifact: ridgeAdr, metrics: ridgeAdrMetrics },
+    { name: 'Iconic Random Forest ADR Regressor', family: 'RandomForest', suffix: 'rf-adr', artifact: rfAdr, metrics: rfAdrMetrics },
+    { name: 'Iconic Gradient Boosted ADR Regressor (XGBoost-style)', family: 'GradientBoostedTrees', suffix: 'gbdt-adr', artifact: gbdtAdr, metrics: gbdtAdrMetrics },
+  ].sort((a, b) => a.metrics.mae - b.metrics.mae);
+
+  const adrWinnerFamily = adrCandidates[0].family;
+  for (let i = 0; i < adrCandidates.length; i++) {
+    const c = adrCandidates[i];
+    const beatsBaseline = c.metrics.mae <= adrBaselineMetrics.mae;
+    const status = activatePassing && i === 0 && beatsBaseline ? 'Active' : 'Shadow';
+    await db.modelVersion.create({
+      data: {
+        name: c.name,
+        modelFamily: c.family,
+        version: `${versionStamp}-${c.suffix}`,
+        targetMetric: 'adr_demand',
+        trainWindowStart: splits.train[0]?.checkInStr || todayStr,
+        trainWindowEnd: splits.train[splits.train.length - 1]?.checkInStr || todayStr,
+        valWindowStart: splits.val[0]?.checkInStr || todayStr,
+        valWindowEnd: splits.val[splits.val.length - 1]?.checkInStr || todayStr,
+        testWindowStart: splits.test[0]?.checkInStr || todayStr,
+        testWindowEnd: splits.test[splits.test.length - 1]?.checkInStr || todayStr,
+        sampleCount: trainAdr.length + testAdr.length,
+        featureSchemaJson: JSON.stringify(ML_FEATURE_SCHEMA),
+        artifactJson: JSON.stringify(c.artifact),
+        metricsJson: JSON.stringify(c.metrics),
+        baselineMetricsJson: JSON.stringify(adrBaselineMetrics),
+        deploymentStatus: status,
+        notes: `${c.family} evaluated on chronological 70/15/15 split vs Property.baseRate naive baseline.`,
+      },
+    });
+  }
+
+  // --- B. Cancellation Risk Classifiers (Logistic + GBDT Binomial Deviance) ---
+  const cancelTrainX = splits.train.map((r) => r.x);
+  const cancelTrainY = splits.train.map((r) => r.cancelled);
+  const cancelTestX = splits.test.map((r) => r.x);
+  const cancelTestY = splits.test.map((r) => r.cancelled);
+  const trainMeanCancel = cancelTrainY.reduce((a, b) => a + b, 0) / Math.max(1, cancelTrainY.length);
+  const cancelBaseline = computeBinaryMetrics(cancelTestY, cancelTestY.map(() => trainMeanCancel));
+
+  const logCancel = fitLogisticRegression(cancelTrainX, cancelTrainY, { lambda: 3.0, lr: 0.2, epochs: 220 });
+  const logCancelMetrics = computeBinaryMetrics(cancelTestY, cancelTestX.map((x) => predictLogisticProb(logCancel, x)));
+
+  const gbdtCancel = fitGradientBoostedTrees(cancelTrainX, cancelTrainY, ML_FEATURE_SCHEMA, { task: 'binary', nEstimators: 35, learningRate: 0.08, maxDepth: 3, minSamplesLeaf: 12, l2Leaf: 6, seed: 303 });
+  const gbdtCancelMetrics = computeBinaryMetrics(cancelTestY, cancelTestX.map((x) => predictGradientBoosted(gbdtCancel, x)));
+
+  const cancelCandidates = [
+    { name: 'Iconic Cancellation Risk Classifier', family: 'LogisticRegression', suffix: 'log-cancel', artifact: logCancel, metrics: logCancelMetrics },
+    { name: 'Iconic GBDT Cancellation Risk Classifier', family: 'GradientBoostedTrees', suffix: 'gbdt-cancel', artifact: gbdtCancel, metrics: gbdtCancelMetrics },
+  ].sort((a, b) => a.metrics.brierScore - b.metrics.brierScore);
+
+  for (let i = 0; i < cancelCandidates.length; i++) {
+    const c = cancelCandidates[i];
+    const beatsBaseline = c.metrics.brierScore <= cancelBaseline.brierScore;
+    await db.modelVersion.create({
+      data: {
+        name: c.name,
+        modelFamily: c.family,
+        version: `${versionStamp}-${c.suffix}`,
+        targetMetric: 'cancellation_prob',
+        trainWindowStart: splits.train[0]?.checkInStr || todayStr,
+        trainWindowEnd: splits.train[splits.train.length - 1]?.checkInStr || todayStr,
+        valWindowStart: splits.val[0]?.checkInStr || todayStr,
+        valWindowEnd: splits.val[splits.val.length - 1]?.checkInStr || todayStr,
+        testWindowStart: splits.test[0]?.checkInStr || todayStr,
+        testWindowEnd: splits.test[splits.test.length - 1]?.checkInStr || todayStr,
+        sampleCount: bookingRows.length,
+        featureSchemaJson: JSON.stringify(ML_FEATURE_SCHEMA),
+        artifactJson: JSON.stringify(c.artifact),
+        metricsJson: JSON.stringify(c.metrics),
+        baselineMetricsJson: JSON.stringify(cancelBaseline),
+        deploymentStatus: activatePassing && i === 0 && beatsBaseline ? 'Active' : 'Shadow',
+        notes: `${c.family} predicting cancellation risk against trailing portfolio cancellation prior.`,
+      },
+    });
+  }
+
+  // --- C. Causal Property×Night Occupancy Matrix & Advanced Classifiers ---
   const minHistDateStr = bookingRows[0]?.checkInStr || todayStr;
   const startDt = new Date(`${minHistDateStr}T00:00:00.000Z`);
   const endDt = new Date(`${todayStr}T00:00:00.000Z`);
-
-  const occMap = new Map<string, number>(); // propertyId::YYYY-MM-DD -> 1 if occupied (active/checkedOut)
-  const propPastOcc = new Map<string, { occ: number; totalDays: number }>();
+  const occSet = new Set<string>();
 
   for (const r of pastRes) {
     if (r.status === 'Cancelled') continue;
@@ -399,135 +537,171 @@ export async function trainAndBacktestAllModels() {
     let g = 0;
     while (cur < out && g < 120) {
       const ds = toDateStr(cur);
-      if (ds <= todayStr) {
-        occMap.set(`${r.propertyId}::${ds}`, 1);
-      }
+      if (ds <= todayStr) occSet.add(`${r.propertyId}::${ds}`);
       cur.setUTCDate(cur.getUTCDate() + 1);
       g++;
     }
   }
 
-  const totalHistDays = Math.max(1, Math.round((endDt.getTime() - startDt.getTime()) / 86400000));
-  for (const p of properties) {
-    let occCount = 0;
-    for (const [k] of occMap) {
-      if (k.startsWith(`${p.id}::`)) occCount++;
-    }
-    propPastOcc.set(p.id, {
-      occ: Math.min(100, (occCount / totalHistDays) * 100),
-      totalDays: totalHistDays,
-    });
-  }
-
-  const dailyGrid: Array<{ date: string; dow: number; propOccMean: number; x: number[]; occupied: number }> = [];
+  // Ordered calendar date list for strictly causal trailing property occupancy computation
+  const calendarDays: string[] = [];
   const cursor = new Date(startDt);
   let dayGuard = 0;
   while (cursor <= endDt && dayGuard < 900) {
-    const ds = toDateStr(cursor);
-    const dow = cursor.getUTCDay();
-    const month = cursor.getUTCMonth() + 1;
+    calendarDays.push(toDateStr(cursor));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    dayGuard++;
+  }
+
+  const propOccSeries = new Map<string, number[]>();
+  for (const p of properties) {
+    propOccSeries.set(
+      p.id,
+      calendarDays.map((ds) => (occSet.has(`${p.id}::${ds}`) ? 1 : 0))
+    );
+  }
+
+  const dailyGrid: Array<{ date: string; dow: number; x: number[]; occupied: number }> = [];
+  for (let dIdx = 0; dIdx < calendarDays.length; dIdx++) {
+    const ds = calendarDays[dIdx];
+    const dt = new Date(`${ds}T12:00:00.000Z`);
+    const dow = dt.getUTCDay();
+    const month = dt.getUTCMonth() + 1;
     const isBH = holidaySet.has(ds);
+
     for (const p of properties) {
-      const histOcc = propPastOcc.get(p.id)?.occ ?? 50;
-      const occupied = occMap.get(`${p.id}::${ds}`) ? 1 : 0;
+      const ser = propOccSeries.get(p.id)!;
+      // Strictly past slices [dIdx-7..dIdx-1] and [dIdx-28..dIdx-1] -> ZERO future leakage!
+      const s7 = ser.slice(Math.max(0, dIdx - 7), dIdx);
+      const s28 = ser.slice(Math.max(0, dIdx - 28), dIdx);
+      const causal7 = s7.length > 0 ? (s7.reduce((a, b) => a + b, 0) / s7.length) * 100 : 40;
+      const causal28 = s28.length > 0 ? (s28.reduce((a, b) => a + b, 0) / s28.length) * 100 : 40;
       dailyGrid.push({
         date: ds,
         dow,
-        propOccMean: histOcc,
-        occupied,
+        occupied: ser[dIdx],
         x: encodeOccFeatures({
           baseRate: p.baseRate,
           bedrooms: p.bedrooms,
           dow,
           month,
           isBankHoliday: isBH,
-          histPropertyOccPct: histOcc,
+          causal7dOccPct: Number(causal7.toFixed(1)),
+          causal28dOccPct: Number(causal28.toFixed(1)),
+          attractionScore: attractionScoreMap.get(p.id) ?? 0.35,
         }),
       });
     }
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-    dayGuard++;
   }
 
   const occSplits = splitChronological(dailyGrid);
-  const occModelArtifact = fitLogisticRegression(
-    occSplits.train.map((d) => d.x),
-    occSplits.train.map((d) => d.occupied),
-    { lambda: 4.0, lr: 0.2, epochs: 200 }
-  );
-  const occPreds = occSplits.test.map((d) => predictLogisticProb(occModelArtifact, d.x));
-  const occTrainRate =
-    occSplits.train.reduce((acc, d) => acc + d.occupied, 0) / Math.max(1, occSplits.train.length);
-  const occMetrics = computeBinaryMetrics(
-    occSplits.test.map((d) => d.occupied),
-    occPreds
-  );
-  const occBaseline = computeBinaryMetrics(
-    occSplits.test.map((d) => d.occupied),
-    occSplits.test.map(() => occTrainRate)
-  );
+  const occTrainX = occSplits.train.map((d) => d.x);
+  const occTrainY = occSplits.train.map((d) => d.occupied);
+  const occTestX = occSplits.test.map((d) => d.x);
+  const occTestY = occSplits.test.map((d) => d.occupied);
+  const occTrainRate = occTrainY.reduce((a, b) => a + b, 0) / Math.max(1, occTrainY.length);
+  const occBaseline = computeBinaryMetrics(occTestY, occTestY.map(() => occTrainRate));
 
-  const occModelRecord = await db.modelVersion.create({
-    data: {
-      name: 'Iconic Nightly Occupancy Classifier',
-      modelFamily: 'LogisticRegression',
-      version: `${versionStamp}-occ`,
-      targetMetric: 'occupancy_prob',
-      trainWindowStart: occSplits.train[0]?.date || todayStr,
-      trainWindowEnd: occSplits.train[occSplits.train.length - 1]?.date || todayStr,
-      valWindowStart: occSplits.val[0]?.date || todayStr,
-      valWindowEnd: occSplits.val[occSplits.val.length - 1]?.date || todayStr,
-      testWindowStart: occSplits.test[0]?.date || todayStr,
-      testWindowEnd: occSplits.test[occSplits.test.length - 1]?.date || todayStr,
-      sampleCount: dailyGrid.length,
-      featureSchemaJson: JSON.stringify(OCCUPANCY_FEATURE_SCHEMA),
-      artifactJson: JSON.stringify(occModelArtifact),
-      metricsJson: JSON.stringify(occMetrics),
-      baselineMetricsJson: JSON.stringify(occBaseline),
-      deploymentStatus: 'Shadow',
-      notes: 'Property×stay-date occupancy likelihood classifier across trailing calendar matrix.',
-    },
+  const logOcc = fitLogisticRegression(occTrainX, occTrainY, { lambda: 4.0, lr: 0.2, epochs: 200 });
+  const logOccMetrics = computeBinaryMetrics(occTestY, occTestX.map((x) => predictLogisticProb(logOcc, x)));
+
+  const rfOcc = fitRandomForest(occTrainX, occTrainY, OCCUPANCY_FEATURE_SCHEMA, { task: 'binary', nTrees: 24, maxDepth: 5, minSamplesLeaf: 15, seed: 404 });
+  const rfOccMetrics = computeBinaryMetrics(occTestY, occTestX.map((x) => predictRandomForest(rfOcc, x)));
+
+  const gbdtOcc = fitGradientBoostedTrees(occTrainX, occTrainY, OCCUPANCY_FEATURE_SCHEMA, { task: 'binary', nEstimators: 35, learningRate: 0.08, maxDepth: 3, minSamplesLeaf: 15, l2Leaf: 10, seed: 505 });
+  const gbdtOccMetrics = computeBinaryMetrics(occTestY, occTestX.map((x) => predictGradientBoosted(gbdtOcc, x)));
+
+  const occCandidates = [
+    { name: 'Iconic Nightly Occupancy Logistic Classifier', family: 'LogisticRegression', suffix: 'log-occ', artifact: logOcc, metrics: logOccMetrics },
+    { name: 'Iconic Random Forest Occupancy Classifier', family: 'RandomForest', suffix: 'rf-occ', artifact: rfOcc, metrics: rfOccMetrics },
+    { name: 'Iconic Gradient Boosted Occupancy Classifier', family: 'GradientBoostedTrees', suffix: 'gbdt-occ', artifact: gbdtOcc, metrics: gbdtOccMetrics },
+  ].sort((a, b) => a.metrics.brierScore - b.metrics.brierScore);
+
+  for (let i = 0; i < occCandidates.length; i++) {
+    const c = occCandidates[i];
+    const beatsBaseline = c.metrics.brierScore <= occBaseline.brierScore;
+    await db.modelVersion.create({
+      data: {
+        name: c.name,
+        modelFamily: c.family,
+        version: `${versionStamp}-${c.suffix}`,
+        targetMetric: 'occupancy_prob',
+        trainWindowStart: occSplits.train[0]?.date || todayStr,
+        trainWindowEnd: occSplits.train[occSplits.train.length - 1]?.date || todayStr,
+        valWindowStart: occSplits.val[0]?.date || todayStr,
+        valWindowEnd: occSplits.val[occSplits.val.length - 1]?.date || todayStr,
+        testWindowStart: occSplits.test[0]?.date || todayStr,
+        testWindowEnd: occSplits.test[occSplits.test.length - 1]?.date || todayStr,
+        sampleCount: dailyGrid.length,
+        featureSchemaJson: JSON.stringify(OCCUPANCY_FEATURE_SCHEMA),
+        artifactJson: JSON.stringify(c.artifact),
+        metricsJson: JSON.stringify(c.metrics),
+        baselineMetricsJson: JSON.stringify(occBaseline),
+        deploymentStatus: activatePassing && i === 0 && beatsBaseline ? 'Active' : 'Shadow',
+        notes: `${c.family} using strictly causal 7d/28d property momentum + spatial POI relevance.`,
+      },
+    });
+  }
+
+  // --- D. SARIMAX-Style Autoregressive + Exogenous Portfolio Horizon Forecaster ---
+  const dailyPortfolioSeries = calendarDays.map((ds, idx) => {
+    let occCount = 0;
+    for (const p of properties) occCount += propOccSeries.get(p.id)![idx];
+    const dt = new Date(`${ds}T12:00:00.000Z`);
+    const doy = Math.round((dt.getTime() - new Date(`${ds.slice(0, 4)}-01-01T12:00:00.000Z`).getTime()) / 86400000);
+    return {
+      date: ds,
+      dow: dt.getUTCDay(),
+      isHoliday: holidaySet.has(ds) ? 1 : 0,
+      sinDoy: Math.sin((2 * Math.PI * doy) / 365),
+      cosDoy: Math.cos((2 * Math.PI * doy) / 365),
+      occPct: (occCount / Math.max(1, properties.length)) * 100,
+    };
   });
 
-  // --- Model 3: Multi-Horizon Forecast Backtest & 7/14/30/60d Projections ---
-  const dailyPortfolioSeries = new Map<string, { dow: number; occCount: number; occPct: number }>();
-  for (const row of dailyGrid) {
-    const cur = dailyPortfolioSeries.get(row.date) || { dow: row.dow, occCount: 0, occPct: 0 };
-    cur.occCount += row.occupied;
-    cur.occPct = (cur.occCount / Math.max(1, properties.length)) * 100;
-    dailyPortfolioSeries.set(row.date, cur);
-  }
-  const seriesArr = Array.from(dailyPortfolioSeries.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([date, v]) => ({ date, ...v }));
-  const seriesSplit = splitChronological(seriesArr);
-
-  // Fit day-of-week effect on train slice + causal trailing 28-day anchor (no future leakage)
-  const dowMeans = new Array(7).fill(0);
-  const dowCounts = new Array(7).fill(0);
-  for (const pt of seriesSplit.train) {
-    dowMeans[pt.dow] += pt.occPct;
-    dowCounts[pt.dow]++;
-  }
-  for (let d = 0; d < 7; d++) {
-    dowMeans[d] = dowCounts[d] > 0 ? dowMeans[d] / dowCounts[d] : 50;
-  }
-
-  const predictCausalTrailing = (idx: number, dow: number) => {
-    const start = Math.max(0, idx - 28);
-    const window = seriesArr.slice(start, idx);
-    const trailingMean =
-      window.length > 0
-        ? window.reduce((s, p) => s + p.occPct, 0) / window.length
-        : dowMeans[dow];
-    return Math.max(0, Math.min(100, 0.75 * trailingMean + 0.25 * dowMeans[dow]));
+  const buildSarimaxX = (vals: number[], idx: number) => {
+    const pt = dailyPortfolioSeries[idx] || {
+      dow: new Date(now.getTime() + (idx - dailyPortfolioSeries.length + 1) * 86400000).getUTCDay(),
+      isHoliday: 0,
+      sinDoy: 0,
+      cosDoy: 1,
+    };
+    const lag1 = vals[idx - 1] ?? 50;
+    const lag7 = vals[idx - 7] ?? lag1;
+    const lag14 = vals[idx - 14] ?? lag7;
+    const win7 = vals.slice(Math.max(0, idx - 7), idx);
+    const roll7 = win7.length > 0 ? win7.reduce((a, b) => a + b, 0) / win7.length : lag1;
+    return [
+      lag1,
+      lag7,
+      lag14,
+      roll7,
+      pt.dow === 5 ? 1 : 0,
+      pt.dow === 6 ? 1 : 0,
+      pt.dow === 0 ? 1 : 0,
+      pt.isHoliday,
+      pt.sinDoy,
+      pt.cosDoy,
+    ];
   };
 
-  const testStartIdx = seriesArr.length - seriesSplit.test.length;
+  const seriesSplit = splitChronological(dailyPortfolioSeries);
+  const rawOccVals = dailyPortfolioSeries.map((p) => p.occPct);
+  const sarimaxTrainX: number[][] = [];
+  const sarimaxTrainY: number[] = [];
+  for (let i = 14; i < seriesSplit.train.length; i++) {
+    sarimaxTrainX.push(buildSarimaxX(rawOccVals, i));
+    sarimaxTrainY.push(rawOccVals[i]);
+  }
+
+  const sarimaxModel = fitRidgeRegression(sarimaxTrainX, sarimaxTrainY, 12.0);
+  const testStartIdx = dailyPortfolioSeries.length - seriesSplit.test.length;
   const testActualOcc = seriesSplit.test.map((d) => d.occPct);
-  const testPredOcc = seriesSplit.test.map((d, offset) =>
-    predictCausalTrailing(testStartIdx + offset, d.dow)
-  );
+  const testPredOcc = seriesSplit.test.map((_, off) => {
+    const pred = predictRidge(sarimaxModel, buildSarimaxX(rawOccVals, testStartIdx + off));
+    return Math.max(0, Math.min(100, pred));
+  });
+
   const trainOverallMean =
     seriesSplit.train.reduce((acc, d) => acc + d.occPct, 0) / Math.max(1, seriesSplit.train.length);
   const forecastMetrics = computeRegressionMetrics(testActualOcc, testPredOcc);
@@ -536,17 +710,11 @@ export async function trainAndBacktestAllModels() {
     testActualOcc.map(() => trainOverallMean)
   );
 
-  const latest28d = seriesArr.slice(-28);
-  const latestTrailingOcc =
-    latest28d.length > 0
-      ? latest28d.reduce((s, p) => s + p.occPct, 0) / latest28d.length
-      : trainOverallMean;
-
   const forecastModelRecord = await db.modelVersion.create({
     data: {
-      name: 'Iconic Trailing-Level & DOW Horizon Forecaster',
-      modelFamily: 'SeasonalNaiveForecast',
-      version: `${versionStamp}-forecast`,
+      name: 'Iconic SARIMAX Autoregressive Horizon Forecaster',
+      modelFamily: 'RidgeRegression',
+      version: `${versionStamp}-sarimax`,
       targetMetric: 'occupancy_forecast',
       trainWindowStart: seriesSplit.train[0]?.date || todayStr,
       trainWindowEnd: seriesSplit.train[seriesSplit.train.length - 1]?.date || todayStr,
@@ -554,36 +722,61 @@ export async function trainAndBacktestAllModels() {
       valWindowEnd: seriesSplit.val[seriesSplit.val.length - 1]?.date || todayStr,
       testWindowStart: seriesSplit.test[0]?.date || todayStr,
       testWindowEnd: seriesSplit.test[seriesSplit.test.length - 1]?.date || todayStr,
-      sampleCount: seriesArr.length,
-      featureSchemaJson: JSON.stringify(['trailing28dLevel', 'dayOfWeek']),
-      artifactJson: JSON.stringify({ dowMeans, latestTrailingOcc, residualRmse: forecastMetrics.rmse }),
+      sampleCount: dailyPortfolioSeries.length,
+      featureSchemaJson: JSON.stringify(['lag_1', 'lag_7', 'lag_14', 'roll_7d', 'fri', 'sat', 'sun', 'holiday', 'sinDoy', 'cosDoy']),
+      artifactJson: JSON.stringify(sarimaxModel),
       metricsJson: JSON.stringify(forecastMetrics),
       baselineMetricsJson: JSON.stringify(forecastBaseline),
-      deploymentStatus: 'Shadow',
-      notes: 'Causal 28d trailing-level + DOW forecaster with 7/14/30/60d RMSE intervals.',
+      deploymentStatus: activatePassing && forecastMetrics.mae <= forecastBaseline.mae ? 'Active' : 'Shadow',
+      notes: 'Seasonal AR(1,7,14) + Exogenous DOW/Holiday/Annual Ridge forecaster evaluated chronologically.',
     },
   });
+
+  // Iterative recursive forward simulation over 60 days
+  const simBuffer = [...rawOccVals];
+  const dailyForwardOcc: number[] = [];
+  for (let h = 0; h < 60; h++) {
+    const dt = new Date(now.getTime() + h * 86400000);
+    const ds = toDateStr(dt);
+    const dow = dt.getUTCDay();
+    const doy = Math.round((dt.getTime() - new Date(`${ds.slice(0, 4)}-01-01T12:00:00.000Z`).getTime()) / 86400000);
+    const idx = simBuffer.length;
+    const lag1 = simBuffer[idx - 1] ?? 50;
+    const lag7 = simBuffer[idx - 7] ?? lag1;
+    const lag14 = simBuffer[idx - 14] ?? lag7;
+    const win7 = simBuffer.slice(Math.max(0, idx - 7), idx);
+    const roll7 = win7.length > 0 ? win7.reduce((a, b) => a + b, 0) / win7.length : lag1;
+    const x = [
+      lag1,
+      lag7,
+      lag14,
+      roll7,
+      dow === 5 ? 1 : 0,
+      dow === 6 ? 1 : 0,
+      dow === 0 ? 1 : 0,
+      holidaySet.has(ds) ? 1 : 0,
+      Math.sin((2 * Math.PI * doy) / 365),
+      Math.cos((2 * Math.PI * doy) / 365),
+    ];
+    const nextOcc = Math.max(5, Math.min(98, predictRidge(sarimaxModel, x)));
+    simBuffer.push(nextOcc);
+    dailyForwardOcc.push(nextOcc);
+  }
 
   const avgPortfolioAdr =
     testAdr.length > 0
       ? testAdr.reduce((s, r) => s + r.nightlyAdr, 0) / testAdr.length
       : properties.reduce((s, p) => s + p.baseRate, 0) / Math.max(1, properties.length);
-  const horizons = [7, 14, 30, 60];
-  const horizonForecasts = horizons.map((h) => {
-    let sumOcc = 0;
-    for (let i = 0; i < h; i++) {
-      const dt = new Date(now.getTime() + i * 86400000);
-      sumOcc += 0.75 * latestTrailingOcc + 0.25 * dowMeans[dt.getUTCDay()];
-    }
-    const meanOccPct = Number((sumOcc / h).toFixed(1));
+
+  const horizonForecasts = [7, 14, 30, 60].map((h) => {
+    const slice = dailyForwardOcc.slice(0, h);
+    const meanOccPct = Number((slice.reduce((a, b) => a + b, 0) / slice.length).toFixed(1));
     const expectedRoomNights = Math.round((meanOccPct / 100) * properties.length * h);
-    const lowOccPct = Math.max(0, Number((meanOccPct - forecastMetrics.rmse).toFixed(1)));
-    const highOccPct = Math.min(100, Number((meanOccPct + forecastMetrics.rmse).toFixed(1)));
     return {
       horizonDays: h,
       predictedOccPct: meanOccPct,
-      occIntervalLowPct: lowOccPct,
-      occIntervalHighPct: highOccPct,
+      occIntervalLowPct: Math.max(0, Number((meanOccPct - forecastMetrics.rmse).toFixed(1))),
+      occIntervalHighPct: Math.min(100, Number((meanOccPct + forecastMetrics.rmse).toFixed(1))),
       expectedRoomNights,
       expectedRevenueGbp: Math.round(expectedRoomNights * avgPortfolioAdr),
     };
@@ -593,18 +786,17 @@ export async function trainAndBacktestAllModels() {
     data: {
       modelVersionId: forecastModelRecord.id,
       horizonDays: 60,
-      scope: 'Portfolio (23 properties)',
+      scope: `Portfolio (${properties.length} properties)`,
       outputsJson: JSON.stringify(horizonForecasts),
       metricsSummaryJson: JSON.stringify(forecastMetrics),
-      dataCoverageNotes: `${seriesArr.length} historical portfolio days evaluated chronologically.`,
+      dataCoverageNotes: `${dailyPortfolioSeries.length} historical days evaluated with SARIMAX AR(1,7,14)+seasonal covariates.`,
     },
   });
 
-  // --- Model 4: Empirical Event-Impact Estimation (No blind fixed uplift!) ---
-  // Compare past UK bank holidays vs non-holiday dates on the same day of week across portfolio
+  // --- E. Empirical Event-Impact Estimation (No blind fixed uplift!) ---
   const treatedOcc: number[] = [];
   const controlOcc: number[] = [];
-  for (const pt of seriesArr) {
+  for (const pt of dailyPortfolioSeries) {
     if (holidaySet.has(pt.date)) treatedOcc.push(pt.occPct);
     else if (pt.dow === 1 || pt.dow === 5 || pt.dow === 0) controlOcc.push(pt.occPct);
   }
@@ -634,7 +826,6 @@ export async function trainAndBacktestAllModels() {
       ? 'Weak'
       : 'InsufficientData';
 
-  // Conservative rule: Zero automatic uplift if evidence is Weak or InsufficientData or negative!
   const recommendedMaxUpliftPct =
     evidenceStrength === 'Strong' || evidenceStrength === 'Moderate'
       ? Math.max(0, Math.min(18, Number((Math.max(0, adrLiftPct) * 0.65).toFixed(1))))
@@ -676,7 +867,6 @@ export async function trainAndBacktestAllModels() {
     },
   });
 
-  // Also explicitly log missing ticketmaster/local concert evidence when zero Ticketmaster historical events exist
   await db.eventImpactEstimate.upsert({
     where: { scopeKey: 'portfolio::local_concerts_and_sports' },
     create: {
@@ -706,21 +896,32 @@ export async function trainAndBacktestAllModels() {
 
   await db.auditEvent.create({
     data: {
-      actor: 'ml:trainer',
-      action: 'ML_MODELS_TRAINED_AND_BACKTESTED',
+      actor: 'ml:advanced-trainer',
+      action: 'ADVANCED_ML_SUITE_TRAINED_AND_STARTED',
       scopeType: 'MLPipeline',
       scopeId: versionStamp,
-      newValue: `ADR MAE £${adrMetrics.mae} (baseline £${adrBaselineMetrics.mae}); Cancel Brier ${cancelMetrics.brierScore}; Occ Brier ${occMetrics.brierScore}; Holiday Evidence ${evidenceStrength} (0% blind uplift guard active)`,
+      newValue: `ADR winner=${adrWinnerFamily} MAE £${adrCandidates[0].metrics.mae} (base £${adrBaselineMetrics.mae}); Cancel winner=${cancelCandidates[0].family} Brier ${cancelCandidates[0].metrics.brierScore}; Occ winner=${occCandidates[0].family} Brier ${occCandidates[0].metrics.brierScore}; SARIMAX MAE ${forecastMetrics.mae}`,
     },
   });
 
   return {
     versionStamp,
     models: {
-      adr: { id: adrModelRecord.id, metrics: adrMetrics, baseline: adrBaselineMetrics },
-      cancel: { metrics: cancelMetrics, baseline: cancelBaselineMetrics },
-      occupancy: { id: occModelRecord.id, metrics: occMetrics, baseline: occBaseline },
-      forecast: { id: forecastModelRecord.id, metrics: forecastMetrics, baseline: forecastBaseline, horizonForecasts },
+      adrWinner: adrCandidates[0].family,
+      adrAll: adrCandidates.map((c) => ({ family: c.family, ...c.metrics })),
+      adrBaseline: adrBaselineMetrics,
+      cancelWinner: cancelCandidates[0].family,
+      cancelAll: cancelCandidates.map((c) => ({ family: c.family, ...c.metrics })),
+      cancelBaseline,
+      occWinner: occCandidates[0].family,
+      occAll: occCandidates.map((c) => ({ family: c.family, ...c.metrics })),
+      occBaseline,
+      forecast: {
+        id: forecastModelRecord.id,
+        metrics: forecastMetrics,
+        baseline: forecastBaseline,
+        horizonForecasts,
+      },
     },
     eventImpactSummary: {
       holidayEvidenceStrength: evidenceStrength,
@@ -731,4 +932,3 @@ export async function trainAndBacktestAllModels() {
     },
   };
 }
-

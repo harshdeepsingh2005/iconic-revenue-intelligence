@@ -731,24 +731,41 @@ export function MlGovernanceAndBacktestSection() {
                       <StatusBadge state={m.deploymentStatus} />
                     </td>
                     <td className="p-3 text-right">
-                      <button
-                        disabled={Boolean(busyAction)}
-                        onClick={() =>
-                          void runMlAction(
-                            {
-                              action: 'toggle_model_status',
-                              modelId: m.id,
-                              deploymentStatus: m.deploymentStatus === 'RolledBack' ? 'Shadow' : 'RolledBack',
-                            },
-                            m.deploymentStatus === 'RolledBack' ? 'Restore Shadow Mode' : 'Rollback to Rules Fallback'
-                          )
-                        }
-                        className="px-2.5 py-1 rounded border text-[11px] font-semibold inline-flex items-center gap-1"
-                        style={{ borderColor: 'var(--card-border)' }}
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                        <span>{m.deploymentStatus === 'RolledBack' ? 'Restore Shadow' : 'Rollback'}</span>
-                      </button>
+                      <div className="inline-flex items-center gap-1">
+                        {m.deploymentStatus !== 'Active' && (
+                          <button
+                            disabled={Boolean(busyAction)}
+                            onClick={() =>
+                              void runMlAction(
+                                { action: 'toggle_model_status', modelId: m.id, deploymentStatus: 'Active' },
+                                `Started ${m.name} (In-app inference only, no publish)`
+                              )
+                            }
+                            className="px-2 py-1 rounded border text-[11px] font-semibold"
+                            style={{ borderColor: 'var(--tertiary-fixed-dim)', color: 'var(--tertiary-fixed-dim)' }}
+                          >
+                            Start
+                          </button>
+                        )}
+                        <button
+                          disabled={Boolean(busyAction)}
+                          onClick={() =>
+                            void runMlAction(
+                              {
+                                action: 'toggle_model_status',
+                                modelId: m.id,
+                                deploymentStatus: m.deploymentStatus === 'RolledBack' ? 'Shadow' : 'RolledBack',
+                              },
+                              m.deploymentStatus === 'RolledBack' ? 'Restore Shadow Mode' : 'Rollback to Rules Fallback'
+                            )
+                          }
+                          className="px-2.5 py-1 rounded border text-[11px] font-semibold inline-flex items-center gap-1"
+                          style={{ borderColor: 'var(--card-border)' }}
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>{m.deploymentStatus === 'RolledBack' ? 'Shadow' : 'Rollback'}</span>
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );

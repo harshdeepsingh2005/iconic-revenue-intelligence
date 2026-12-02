@@ -1,0 +1,421 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Property {
+  id               String   @id
+  organisationId   String   @default("org_iconic_spaces")
+  code             String   @unique
+  name             String
+  type             String   @default("Apartment")
+  city             String?
+  bedrooms         Int      @default(1)
+  bathrooms        Float    @default(1)
+  maxGuests        Int      @default(2)
+  baseRate         Float    @default(120)
+  weekendRate      Float?
+  currency         String   @default("GBP")
+  status           String   @default("Active")
+  isPublished      Boolean  @default(true)
+  beds24Mapped     Boolean  @default(false)
+  beds24PropertyId Int?
+  beds24RoomId     Int?
+  latitude         Float?
+  longitude        Float?
+  timezone         String   @default("Europe/London")
+  coordinateStatus String   @default("Missing") // Verified | Approximate | Missing
+  pmsUpdatedAt     DateTime?
+  syncedAt         DateTime @default(now())
+
+  policy          PricingPolicyConfig?
+  reservations    Reservation[]
+  blockedDates    BlockedDate[]
+  rateSnapshots   DailyRateSnapshot[]
+  recommendations PricingRecommendation[]
+  publishingJobs  PublishingJob[]
+  locationLinks   PropertyLocationRelevance[]
+  dateFeatures    PropertyDateFeature[]
+  eventImpacts    EventImpactEstimate[]
+}
+
+model PricingPolicyConfig {
+  id                      String   @id @default(cuid())
+  propertyId              String   @unique
+  minFloorRate            Float
+  maxCeilingRate          Float
+  maxDailyChangePct       Float    @default(25)
+  weekendMultiplier       Float    @default(1.2)
+  roundingStep            Int      @default(1)
+  defaultMinStay          Int      @default(2)
+  autoPublishEnabled      Boolean  @default(false) // Safe default: OFF until explicitly authorised
+  autoApproveMaxChangePct Float    @default(10)
+  minConfidenceThreshold  Float    @default(0.75)
+  excludedDatesJson       String   @default("[]")
+  manualOverridesJson     String   @default("{}")
+  seasonalRulesJson       String   @default("[]")
+  isCalibrated            Boolean  @default(false)
+  updatedAt               DateTime @updatedAt
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+}
+
+model Reservation {
+  id             String    @id
+  reservationNum String    @unique
+  propertyId     String
+  source         String
+  status         String
+  checkInDate    DateTime
+  checkOutDate   DateTime
+  nights         Int       @default(1)
+  numberOfGuests Int       @default(1)
+  totalAmount    Float     @default(0)
+  amountPaid     Float     @default(0)
+  bookedAt       DateTime?
+  modifiedAt     DateTime?
+  cancelledAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, checkInDate])
+  @@index([status])
+  @@index([source])
+}
+
+model BlockedDate {
+  id         String   @id
+  propertyId String
+  startDate  DateTime
+  endDate    DateTime
+  reason     String?
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, startDate])
+}
+
+model DailyRateSnapshot {
+  id         String   @id @default(cuid())
+  propertyId String
+  stayDate   String   // YYYY-MM-DD in property-local calendar
+  rate       Float
+  minStay    Int      @default(1)
+  available  Boolean  @default(true)
+  source     String   // smoobu_calendar | pms_override | beds24_verified
+  capturedAt DateTime @default(now())
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@unique([propertyId, stayDate, source])
+  @@index([propertyId, stayDate])
+}
+
+model UkBankHoliday {
+  date     String @id // YYYY-MM-DD
+  title    String
+  division String @default("england-and-wales")
+}
+
+model PricingRun {
+  id                  String   @id @default(cuid())
+  ruleSetVersion      String
+  horizonDays         Int
+  status              String   @default("Completed")
+  propertyCount       Int      @default(0)
+  recommendationCount Int      @default(0)
+  notes               String?
+  startedAt           DateTime @default(now())
+  completedAt         DateTime?
+
+  recommendations PricingRecommendation[]
+}
+
+model PricingRecommendation {
+  id                     String   @id @default(cuid())
+  runId                  String
+  propertyId             String
+  stayDate               String   // YYYY-MM-DD
+  currency               String   @default("GBP")
+  baseRate               Float
+  calculatedRate         Float
+  recommendedRate        Float
+  currentKnownRate       Float?
+  minStay                Int      @default(2)
+  factorSeasonality      Float    @default(1)
+  factorDayOfWeek        Float    @default(1)
+  factorOccupancy        Float    @default(1)
+  factorLeadTime         Float    @default(1)
+  factorEvent            Float    @default(1)
+  factorMarket           Float    @default(1)
+  constraintsAppliedJson String   @default("[]")
+  explanation            String
+  confidenceScore        Float    @default(0.75)
+  dataQualityStatus      String   @default("Valid") // Valid | Stale | Insufficient
+  // Distinct lifecycle states (never collapsed into a single boolean)
+  // Recommended | NeedsReview | Approved | EditedAndApproved | Rejected | Queued | Submitted | Accepted | Verified | Failed | Unknown
+  lifecycleState         String   @default("NeedsReview")
+  approvedRate           Float?
+  approvedBy             String?
+  approvedAt             DateTime?
+  rejectionReason        String?
+  pmsCommandKey          String?
+  channelStatus          String?
+  lastSubmittedRate      Float?
+  lastVerifiedRate       Float?
+  verificationError      String?
+  shadowModelRate        Float?
+  mlBookingProb          Float?
+  mlCancelProb           Float?
+  mlExpectedRevenue      Float?
+  mlEventImpactLiftPct   Float?
+  mlModelVersion         String?
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  run            PricingRun      @relation(fields: [runId], references: [id], onDelete: Cascade)
+  property       Property        @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  publishingJobs PublishingJob[]
+
+  @@unique([propertyId, stayDate])
+  @@index([lifecycleState])
+  @@index([stayDate])
+}
+
+model PublishingJob {
+  id                  String   @id @default(cuid())
+  recommendationId    String?
+  propertyId          String
+  stayDate            String
+  idempotencyKey      String   @unique
+  commandType         String   @default("APPLY_RATES") // APPLY_RATES | ROLLBACK_RATES
+  intendedRate        Float
+  minStay             Int      @default(2)
+  actor               String
+  status              String   // Queued | Submitted | Accepted | Verified | VerificationMismatch | Failed | Unknown
+  pmsStatus           String?
+  channelStatus       String?
+  rollbackPayloadJson String?
+  responseJson        String?
+  errorMessage        String?
+  attemptCount        Int      @default(1)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  recommendation PricingRecommendation? @relation(fields: [recommendationId], references: [id], onDelete: SetNull)
+  property       Property               @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, stayDate])
+  @@index([status])
+}
+
+model AuditEvent {
+  id            String   @id @default(cuid())
+  actor         String
+  action        String
+  scopeType     String
+  scopeId       String
+  previousValue String?
+  newValue      String?
+  correlationId String?
+  details       String?
+  createdAt     DateTime @default(now())
+
+  @@index([scopeType, scopeId])
+  @@index([createdAt])
+}
+
+model SystemConfig {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+model PmsDomainEventInbox {
+  id              String    @id @default(cuid())
+  eventId         String    @unique
+  eventType       String
+  propertyIdsJson String    @default("[]")
+  payloadJson     String
+  status          String    @default("Pending") // Pending | Processed | Failed | DeadLetter
+  attempts        Int       @default(0)
+  nextRetryAt     DateTime?
+  lastError       String?
+  receivedAt      DateTime  @default(now())
+  processedAt     DateTime?
+
+  @@index([status, receivedAt])
+}
+
+model LocalEvent {
+  id                 String   @id @default(cuid())
+  source             String   // ticketmaster | eventbrite | venue_calendar | council | uk_bank_holiday | curated
+  externalEventId    String
+  name               String
+  category           String
+  venueName          String?
+  city               String
+  latitude           Float?
+  longitude          Float?
+  startAt            DateTime
+  endAt              DateTime
+  affectedNightsJson String   @default("[]")
+  expectedAttendance Int?
+  venueCapacity      Int?
+  ticketSignal       String   @default("Unknown") // Available | SellingFast | SoldOut | Unknown
+  sourceConfidence   Float    @default(0.5)
+  isProxySignal      Boolean  @default(false)
+  lastUpdatedAt      DateTime @default(now())
+
+  relevanceLinks PropertyLocationRelevance[]
+
+  @@unique([source, externalEventId])
+  @@index([city, startAt])
+}
+
+model LocalAttraction {
+  id                String   @id @default(cuid())
+  source            String   // curated_cardiff | google_places | official_venue
+  externalPlaceId   String
+  name              String
+  category          String   // Stadium | Arena | University | ConferenceCentre | Landmark | TransportHub
+  city              String
+  latitude          Float
+  longitude         Float
+  capacity          Int?
+  seasonalRelevance String   @default("YearRound")
+  isProxySignal     Boolean  @default(true) // Proxy destination only; not a live footfall feed
+  sourceConfidence  Float    @default(0.8)
+  lastUpdatedAt     DateTime @default(now())
+
+  relevanceLinks PropertyLocationRelevance[]
+
+  @@unique([source, externalPlaceId])
+  @@index([city, category])
+}
+
+model PropertyLocationRelevance {
+  id                      String   @id @default(cuid())
+  propertyId              String
+  targetType              String   // event | attraction
+  eventId                 String?
+  attractionId            String?
+  haversineKm             Float
+  estimatedDriveMinutes   Float?
+  estimatedWalkMinutes    Float?
+  estimatedTransitMinutes Float?
+  routingSource           String   @default("haversine_proxy") // google_routes | haversine_proxy
+  relevanceScore          Float
+  computedAt              DateTime @default(now())
+
+  property   Property         @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  event      LocalEvent?      @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  attraction LocalAttraction? @relation(fields: [attractionId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, targetType])
+}
+
+model PropertyDateFeature {
+  id                     String   @id @default(cuid())
+  propertyId             String
+  stayDate               String
+  capturedAt             DateTime @default(now())
+  featureSource          String   @default("pms_reconciled+live_demand")
+  dataQualityStatus      String   @default("Valid") // Valid | Partial | Stale
+  daysToArrival          Int
+  dayOfWeek              Int
+  month                  Int
+  isWeekend              Boolean
+  isBankHoliday          Boolean
+  isOccupiedOrBlocked    Boolean
+  baseRate               Float
+  currentKnownRate       Float?
+  onTheBooksPct          Float
+  pace7dBookings         Int      @default(0)
+  pace14dBookings        Int      @default(0)
+  histMonthOccPct        Float?
+  histPropertyAdr        Float?
+  avgLeadTimeDays        Float?
+  cancelRatePropertyPct  Float?
+  nearbyEventCount       Int      @default(0)
+  maxEventRelevance      Float    @default(0)
+  nearestEventKm         Float?
+  nearestEventTravelMin  Float?
+  attractionScore        Float    @default(0)
+  competitorSignalStatus String   @default("Missing")
+  weatherSignalStatus    String   @default("Missing")
+  missingFieldsJson      String   @default("[]")
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@unique([propertyId, stayDate])
+  @@index([stayDate])
+}
+
+model ModelVersion {
+  id                  String   @id @default(cuid())
+  name                String
+  modelFamily         String   // RidgeRegression | LogisticRegression | SeasonalNaiveForecast | ConstrainedOptimiser
+  version             String
+  targetMetric        String
+  trainWindowStart    String
+  trainWindowEnd      String
+  valWindowStart      String
+  valWindowEnd        String
+  testWindowStart     String
+  testWindowEnd       String
+  sampleCount         Int
+  featureSchemaJson   String
+  artifactJson        String
+  metricsJson         String
+  baselineMetricsJson String
+  deploymentStatus    String   @default("Shadow") // Candidate | Shadow | Active | RolledBack
+  notes               String?
+  createdAt           DateTime @default(now())
+
+  forecastRuns ForecastRun[]
+
+  @@index([targetMetric, deploymentStatus])
+}
+
+model EventImpactEstimate {
+  id                      String   @id @default(cuid())
+  scopeKey                String   @unique
+  eventType               String
+  propertyId              String?
+  treatedNights           Int
+  controlNights           Int
+  treatedOccPct           Float
+  controlOccPct           Float
+  occLiftPctPoints        Float
+  treatedAdr              Float
+  controlAdr              Float
+  adrLiftPct              Float
+  evidenceStrength        String   // Strong | Moderate | Weak | InsufficientData
+  recommendedMaxUpliftPct Float
+  confidenceScore         Float
+  evaluatedWindow         String
+  computedAt              DateTime @default(now())
+
+  property Property? @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+}
+
+model ForecastRun {
+  id                 String   @id @default(cuid())
+  modelVersionId     String?
+  horizonDays        Int
+  scope              String
+  outputsJson        String
+  metricsSummaryJson String?
+  dataCoverageNotes  String?
+  generatedAt        DateTime @default(now())
+
+  modelVersion ModelVersion? @relation(fields: [modelVersionId], references: [id], onDelete: SetNull)
+}
+

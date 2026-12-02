@@ -1,0 +1,104 @@
+import { NextResponse } from 'next/server';
+import { db } from '@/lib/db';
+import { fetchPmsSnapshot, isPmsBridgeConfigured } from '@/lib/pms-client';
+
+interface PmsSnapshotPayload {
+  generatedAt: string;
+  properties: Array<{
+    id: string;
+    code: string;
+    name: string;
+    type: string;
+    city: string | null;
+    bedrooms: number;
+    bathrooms: number;
+    maxGuests: number;
+    baseRate: number;
+    weekendRate: number | null;
+    currency: string;
+    status: string;
+    isPublished: boolean;
+    beds24Mapping: { beds24PropertyId?: number; beds24RoomId?: number } | null;
+  }>;
+}
+
+export async function POST() {
+  try {
+    if (!isPmsBridgeConfigured()) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'PMS bridge environment variables (PMS_BASE_URL, PMS_API_SECRET) are not configured. Using local backfilled database.',
+        },
+        { status: 503 }
+      );
+    }
+
+    const snapshot = (await fetchPmsSnapshot()) as PmsSnapshotPayload;
+    const props = snapshot.properties || [];
+
+    for (const p of props) {
+      await db.property.upsert({
+        where: { id: p.id },
+        create: {
+          id: p.id,
+          code: p.code,
+          name: p.name,
+          type: p.type,
+          city: p.city || 'Cardiff',
+          bedrooms: p.bedrooms,
+          bathrooms: p.bathrooms,
+          maxGuests: p.maxGuests,
+          baseRate: p.baseRate,
+          weekendRate: p.weekendRate,
+          currency: p.currency || 'GBP',
+          status: p.status,
+          isPublished: p.isPublished,
+          beds24Mapped: Boolean(p.beds24Mapping?.beds24RoomId),
+          beds24PropertyId: p.beds24Mapping?.beds24PropertyId ?? null,
+          beds24RoomId: p.beds24Mapping?.beds24RoomId ?? null,
+          syncedAt: new Date(),
+        },
+        update: {
+          name: p.name,
+          baseRate: p.baseRate,
+          weekendRate: p.weekendRate,
+          status: p.status,
+          isPublished: p.isPublished,
+          beds24Mapped: Boolean(p.beds24Mapping?.beds24RoomId),
+          beds24PropertyId: p.beds24Mapping?.beds24PropertyId ?? null,
+          beds24RoomId: p.beds24Mapping?.beds24RoomId ?? null,
+          syncedAt: new Date(),
+        },
+      });
+    }
+
+    await db.systemConfig.upsert({
+      where: { key: 'lastBackfillAt' },
+      create: { key: 'lastBackfillAt', value: new Date().toISOString() },
+      update: { value: new Date().toISOString() },
+    });
+
+    await db.auditEvent.create({
+      data: {
+        actor: 'operator:pms-sync',
+        action: 'LIVE_PMS_SNAPSHOT_SYNCED',
+        scopeType: 'PMS',
+        scopeId: 'org_iconic_spaces',
+        details: JSON.stringify({ propertiesSynced: props.length, generatedAt: snapshot.generatedAt }),
+      },
+    });
+
+    return NextResponse.json({
+      success: true,
+      data: { propertiesSynced: props.length, syncedAt: new Date().toISOString() },
+    });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { success: false, error: err instanceof Error ? err.message : String(err) },
+      { status: 500 }
+    );
+  }
+}
+

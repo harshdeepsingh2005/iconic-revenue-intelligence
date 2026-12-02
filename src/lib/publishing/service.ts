@@ -1,0 +1,417 @@
+import crypto from 'crypto';
+import { db } from '@/lib/db';
+import { dispatchPmsPricingCommand, isPmsBridgeConfigured } from '@/lib/pms-client';
+
+export async function isGlobalEmergencyPauseActive(): Promise<boolean> {
+  const row = await db.systemConfig.findUnique({ where: { key: 'emergencyPause' } });
+  return row?.value === 'true';
+}
+
+export async function setGlobalEmergencyPause(paused: boolean, actor: string) {
+  const prev = await isGlobalEmergencyPauseActive();
+  await db.systemConfig.upsert({
+    where: { key: 'emergencyPause' },
+    create: { key: 'emergencyPause', value: String(paused) },
+    update: { value: String(paused) },
+  });
+  await db.auditEvent.create({
+    data: {
+      actor,
+      action: paused ? 'EMERGENCY_PAUSE_ENABLED' : 'EMERGENCY_PAUSE_CLEARED',
+      scopeType: 'Global',
+      scopeId: 'publishing',
+      previousValue: String(prev),
+      newValue: String(paused),
+    },
+  });
+  return paused;
+}
+
+export async function approveRecommendations(ids: string[], actor: string) {
+  if (ids.length === 0) return { updated: 0 };
+  const recs = await db.pricingRecommendation.findMany({
+    where: { id: { in: ids } },
+    include: { property: { include: { policy: true } } },
+  });
+
+  const now = new Date();
+  let updated = 0;
+
+  for (const rec of recs) {
+    const floor = rec.property.policy?.minFloorRate ?? 25;
+    const ceiling = rec.property.policy?.maxCeilingRate ?? 5000;
+    if (rec.recommendedRate < floor || rec.recommendedRate > ceiling) {
+      throw new Error(
+        `Recommendation ${rec.id} (£${rec.recommendedRate}) violates property bounds [£${floor}, £${ceiling}].`
+      );
+    }
+
+    await db.pricingRecommendation.update({
+      where: { id: rec.id },
+      data: {
+        lifecycleState: 'Approved',
+        approvedRate: rec.recommendedRate,
+        approvedBy: actor,
+        approvedAt: now,
+        rejectionReason: null,
+      },
+    });
+    await db.auditEvent.create({
+      data: {
+        actor,
+        action: 'RECOMMENDATION_APPROVED',
+        scopeType: 'Recommendation',
+        scopeId: rec.id,
+        previousValue: rec.lifecycleState,
+        newValue: `Approved (£${rec.recommendedRate})`,
+      },
+    });
+    updated++;
+  }
+  return { updated };
+}
+
+export async function editAndApproveRecommendation(
+  id: string,
+  newRate: number,
+  actor: string,
+  reason?: string
+) {
+  const rec = await db.pricingRecommendation.findUnique({
+    where: { id },
+    include: { property: { include: { policy: true } } },
+  });
+  if (!rec) throw new Error('Recommendation not found');
+
+  const floor = rec.property.policy?.minFloorRate ?? 25;
+  const ceiling = rec.property.policy?.maxCeilingRate ?? 5000;
+  if (newRate < floor || newRate > ceiling) {
+    throw new Error(`Edited rate £${newRate} violates policy bounds [£${floor}, £${ceiling}].`);
+  }
+
+  const updated = await db.pricingRecommendation.update({
+    where: { id },
+    data: {
+      lifecycleState: 'EditedAndApproved',
+      approvedRate: newRate,
+      approvedBy: actor,
+      approvedAt: new Date(),
+      rejectionReason: reason || null,
+    },
+  });
+
+  await db.auditEvent.create({
+    data: {
+      actor,
+      action: 'RECOMMENDATION_EDITED_AND_APPROVED',
+      scopeType: 'Recommendation',
+      scopeId: id,
+      previousValue: `Recommended £${rec.recommendedRate}`,
+      newValue: `EditedAndApproved £${newRate}`,
+      details: reason,
+    },
+  });
+
+  return updated;
+}
+
+export async function rejectRecommendation(id: string, actor: string, reason: string) {
+  const rec = await db.pricingRecommendation.findUnique({ where: { id } });
+  if (!rec) throw new Error('Recommendation not found');
+
+  const updated = await db.pricingRecommendation.update({
+    where: { id },
+    data: {
+      lifecycleState: 'Rejected',
+      rejectionReason: reason || 'Rejected by operator',
+    },
+  });
+
+  await db.auditEvent.create({
+    data: {
+      actor,
+      action: 'RECOMMENDATION_REJECTED',
+      scopeType: 'Recommendation',
+      scopeId: id,
+      previousValue: rec.lifecycleState,
+      newValue: 'Rejected',
+      details: reason,
+    },
+  });
+
+  return updated;
+}
+
+/**
+ * Dispatches Approved / EditedAndApproved recommendations back through Iconic PMS.
+ * Keeps Recommended, Approved, Queued, Submitted, Verified, and Failed strictly separate.
+ */
+export async function publishRecommendationsViaPms(options: {
+  recommendationIds: string[];
+  actor: string;
+  publishToChannels: boolean;
+}) {
+  if (await isGlobalEmergencyPauseActive()) {
+    throw new Error('Global emergency publishing pause is active. Clear pause before dispatching.');
+  }
+
+  const recs = await db.pricingRecommendation.findMany({
+    where: {
+      id: { in: options.recommendationIds },
+      lifecycleState: { in: ['Approved', 'EditedAndApproved'] },
+    },
+    include: { property: { include: { policy: true } } },
+  });
+
+  if (recs.length === 0) {
+    throw new Error('No Approved or EditedAndApproved recommendations selected.');
+  }
+
+  if (options.publishToChannels) {
+    const blockedProp = recs.find((r) => !r.property.policy?.autoPublishEnabled);
+    if (blockedProp) {
+      throw new Error(
+        `Channel auto-publish is disabled on ${blockedProp.property.name}. Enable property policy permission or push to PMS staging only.`
+      );
+    }
+  }
+
+  // Group by property for atomic PMS command calls
+  const byProperty = new Map<string, typeof recs>();
+  for (const r of recs) {
+    const list = byProperty.get(r.propertyId) || [];
+    list.push(r);
+    byProperty.set(r.propertyId, list);
+  }
+
+  const results: Array<{ propertyId: string; status: string; count: number; error?: string }> = [];
+
+  for (const [propertyId, items] of byProperty.entries()) {
+    const idempotencyKey = `rev_${propertyId}_${crypto.randomUUID().slice(0, 12)}`;
+
+    // Transition to Queued first
+    await db.pricingRecommendation.updateMany({
+      where: { id: { in: items.map((i) => i.id) } },
+      data: { lifecycleState: 'Queued', pmsCommandKey: idempotencyKey },
+    });
+
+    if (!isPmsBridgeConfigured()) {
+      for (const item of items) {
+        const rate = item.approvedRate ?? item.recommendedRate;
+        await db.publishingJob.create({
+          data: {
+            recommendationId: item.id,
+            propertyId,
+            stayDate: item.stayDate,
+            idempotencyKey: `${idempotencyKey}_${item.stayDate}`,
+            commandType: 'APPLY_RATES',
+            intendedRate: rate,
+            minStay: item.minStay,
+            actor: options.actor,
+            status: 'Queued',
+            pmsStatus: 'PendingBridgeConfig',
+            channelStatus: 'NotRequested',
+            errorMessage: 'PMS_BASE_URL / PMS_API_SECRET not set; job queued locally.',
+          },
+        });
+      }
+      results.push({
+        propertyId,
+        status: 'Queued',
+        count: items.length,
+        error: 'PMS bridge credentials not configured in .env; queued locally.',
+      });
+      continue;
+    }
+
+    const response = await dispatchPmsPricingCommand({
+      idempotencyKey,
+      commandType: 'APPLY_RATES',
+      actor: options.actor,
+      recommendationId: items[0].id,
+      publishToChannels: options.publishToChannels,
+      verifyReadBack: true,
+      items: items.map((i) => ({
+        propertyId,
+        date: i.stayDate,
+        rate: i.approvedRate ?? i.recommendedRate,
+        minStay: i.minStay,
+        reason: `Iconic Revenue Intelligence (${i.id})`,
+      })),
+    });
+
+    if (!response.success || !response.data) {
+      await db.pricingRecommendation.updateMany({
+        where: { id: { in: items.map((i) => i.id) } },
+        data: {
+          lifecycleState: 'Failed',
+          verificationError: response.error || 'PMS dispatch failed',
+        },
+      });
+      for (const item of items) {
+        await db.publishingJob.create({
+          data: {
+            recommendationId: item.id,
+            propertyId,
+            stayDate: item.stayDate,
+            idempotencyKey: `${idempotencyKey}_${item.stayDate}`,
+            commandType: 'APPLY_RATES',
+            intendedRate: item.approvedRate ?? item.recommendedRate,
+            minStay: item.minStay,
+            actor: options.actor,
+            status: 'Failed',
+            errorMessage: response.error || 'PMS dispatch failed',
+          },
+        });
+      }
+      results.push({ propertyId, status: 'Failed', count: items.length, error: response.error });
+      continue;
+    }
+
+    const propOutcome = response.data.propertyOutcomes.find((o) => o.propertyId === propertyId);
+    const channelStatus = propOutcome?.channelStatus || 'NotRequested';
+    const nextState =
+      channelStatus === 'Verified'
+        ? 'Verified'
+        : channelStatus === 'Failed' || channelStatus === 'VerificationMismatch'
+        ? 'Failed'
+        : 'Submitted';
+
+    const rollbackByDate = new Map(
+      response.data.rollbackItems
+        .filter((rb) => rb.propertyId === propertyId)
+        .map((rb) => [rb.date, rb])
+    );
+
+    for (const item of items) {
+      const rate = item.approvedRate ?? item.recommendedRate;
+      const rb = rollbackByDate.get(item.stayDate);
+      const mismatch = propOutcome?.mismatches?.find((m) => m.date === item.stayDate);
+
+      await db.pricingRecommendation.update({
+        where: { id: item.id },
+        data: {
+          lifecycleState: nextState,
+          channelStatus,
+          lastSubmittedRate: rate,
+          lastVerifiedRate: channelStatus === 'Verified' ? rate : mismatch?.observedRate ?? null,
+          verificationError: mismatch
+            ? `Expected £${mismatch.expectedRate}, observed £${mismatch.observedRate ?? 'null'}`
+            : propOutcome?.error ?? null,
+        },
+      });
+
+      await db.publishingJob.create({
+        data: {
+          recommendationId: item.id,
+          propertyId,
+          stayDate: item.stayDate,
+          idempotencyKey: `${idempotencyKey}_${item.stayDate}`,
+          commandType: 'APPLY_RATES',
+          intendedRate: rate,
+          minStay: item.minStay,
+          actor: options.actor,
+          status: nextState,
+          pmsStatus: propOutcome?.pmsStatus ?? 'Applied',
+          channelStatus,
+          rollbackPayloadJson: rb ? JSON.stringify(rb) : null,
+          responseJson: JSON.stringify(propOutcome),
+          errorMessage: mismatch
+            ? `Read-back mismatch: expected ${mismatch.expectedRate}, observed ${mismatch.observedRate}`
+            : propOutcome?.error ?? null,
+        },
+      });
+    }
+
+    await db.auditEvent.create({
+      data: {
+        actor: options.actor,
+        action: 'PMS_PRICING_COMMAND_DISPATCHED',
+        scopeType: 'Property',
+        scopeId: propertyId,
+        correlationId: idempotencyKey,
+        newValue: `${nextState} (${channelStatus})`,
+        details: JSON.stringify({ count: items.length, publishToChannels: options.publishToChannels }),
+      },
+    });
+
+    results.push({ propertyId, status: nextState, count: items.length });
+  }
+
+  return results;
+}
+
+export async function rollbackPublishingJob(jobId: string, actor: string) {
+  const job = await db.publishingJob.findUnique({
+    where: { id: jobId },
+    include: { property: true },
+  });
+  if (!job) throw new Error('Publishing job not found');
+  if (!job.rollbackPayloadJson) {
+    throw new Error('No previous-rate rollback snapshot recorded for this job.');
+  }
+
+  const rb = JSON.parse(job.rollbackPayloadJson) as {
+    propertyId: string;
+    date: string;
+    previousRate: number | null;
+    previousMinStay?: number;
+    previousReason?: string;
+  };
+
+  const restoreRate = rb.previousRate ?? job.property.baseRate;
+  const idempotencyKey = `rollback_${job.id}_${crypto.randomUUID().slice(0, 8)}`;
+
+  const response = await dispatchPmsPricingCommand({
+    idempotencyKey,
+    commandType: 'ROLLBACK_RATES',
+    actor,
+    publishToChannels: job.channelStatus !== 'NotRequested',
+    verifyReadBack: true,
+    items: [
+      {
+        propertyId: rb.propertyId,
+        date: rb.date,
+        rate: restoreRate,
+        minStay: rb.previousMinStay,
+        reason: `Rollback from job ${job.id}`,
+      },
+    ],
+  });
+
+  if (!response.success) {
+    throw new Error(response.error || 'PMS rollback command failed');
+  }
+
+  const rollbackJob = await db.publishingJob.create({
+    data: {
+      recommendationId: job.recommendationId,
+      propertyId: rb.propertyId,
+      stayDate: rb.date,
+      idempotencyKey,
+      commandType: 'ROLLBACK_RATES',
+      intendedRate: restoreRate,
+      minStay: rb.previousMinStay ?? job.minStay,
+      actor,
+      status: 'Verified',
+      pmsStatus: 'Applied',
+      channelStatus: response.data?.propertyOutcomes[0]?.channelStatus ?? 'Applied',
+      responseJson: JSON.stringify(response.data),
+    },
+  });
+
+  await db.auditEvent.create({
+    data: {
+      actor,
+      action: 'RATE_ROLLBACK_EXECUTED',
+      scopeType: 'PublishingJob',
+      scopeId: job.id,
+      previousValue: `£${job.intendedRate}`,
+      newValue: `£${restoreRate}`,
+      correlationId: idempotencyKey,
+    },
+  });
+
+  return rollbackJob;
+}
+

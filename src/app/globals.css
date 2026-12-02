@@ -1,0 +1,129 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   Iconic Revenue Intelligence — Dual-Theme Design Tokens
+   Light: Revenue Intelligence Enterprise | Dark: Obsidian Meridian
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  --surface: #f9f9ff;
+  --surface-dim: #cadaff;
+  --surface-bright: #f9f9ff;
+  --surface-container-lowest: #ffffff;
+  --surface-container-low: #f1f3ff;
+  --surface-container: #e8edff;
+  --surface-container-high: #e0e8ff;
+  --surface-container-highest: #d7e2ff;
+  --on-surface: #041b3c;
+  --on-surface-variant: #43474e;
+  --outline: #74777f;
+  --outline-variant: #c4c6cf;
+
+  --primary: #002043;
+  --on-primary: #ffffff;
+  --primary-container: #17365d;
+  --secondary: #0051d5;
+  --on-secondary: #ffffff;
+  --secondary-container: #316bf3;
+  --secondary-fixed: #dbe1ff;
+  --on-secondary-fixed: #00174b;
+
+  --tertiary: #002522;
+  --tertiary-container: #003d37;
+  --on-tertiary: #ffffff;
+  --on-tertiary-container: #3cafa2;
+  --tertiary-fixed: #89f5e7;
+  --tertiary-fixed-dim: #6bd8cb;
+
+  --error: #ba1a1a;
+  --on-error: #ffffff;
+  --error-container: #ffdad6;
+  --on-error-container: #93000a;
+
+  --sidebar-bg: #ffffff;
+  --header-bg: rgba(249, 249, 255, 0.9);
+  --card-border: #e2e8f0;
+  --card-shadow: 0 1px 3px rgba(23, 43, 77, 0.06);
+  --glow-primary: none;
+  --positive: #16a34a;
+  --positive-bg: #dcfce7;
+  --warning: #b45309;
+  --warning-bg: #fef3c7;
+}
+
+[data-theme="dark"] {
+  --surface: #0b1326;
+  --surface-dim: #090f1f;
+  --surface-bright: #1e293b;
+  --surface-container-lowest: #11192d;
+  --surface-container-low: #131b2e;
+  --surface-container: #162035;
+  --surface-container-high: #1a243b;
+  --surface-container-highest: #273553;
+  --on-surface: #f8fafc;
+  --on-surface-variant: #94a3b8;
+  --outline: #64748b;
+  --outline-variant: #273553;
+
+  --primary: #f8fafc;
+  --on-primary: #0b1326;
+  --primary-container: #1d4ed8;
+  --secondary: #38bdf8;
+  --on-secondary: #ffffff;
+  --secondary-container: #2563eb;
+  --secondary-fixed: rgba(37, 99, 235, 0.2);
+  --on-secondary-fixed: #93c5fd;
+
+  --tertiary: #2dd4bf;
+  --tertiary-container: #064e3b;
+  --on-tertiary: #ffffff;
+  --on-tertiary-container: #34d399;
+  --tertiary-fixed: rgba(20, 184, 166, 0.16);
+  --tertiary-fixed-dim: #14b8a6;
+
+  --error: #f87171;
+  --on-error: #ffffff;
+  --error-container: rgba(127, 29, 29, 0.55);
+  --on-error-container: #fecaca;
+
+  --sidebar-bg: #080e1c;
+  --header-bg: rgba(11, 19, 38, 0.9);
+  --card-border: #273553;
+  --card-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.45);
+  --glow-primary: 0 0 16px rgba(37, 99, 235, 0.35);
+  --positive: #22c55e;
+  --positive-bg: rgba(6, 78, 59, 0.55);
+  --warning: #f59e0b;
+  --warning-bg: rgba(120, 53, 15, 0.45);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--surface);
+  color: var(--on-surface);
+  font-family: var(--font-inter), system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+}
+
+h1,
+h2,
+h3,
+.font-display,
+.metric-value {
+  font-family: var(--font-jakarta), system-ui, -apple-system, sans-serif;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums slashed-zero;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--secondary-container);
+}

@@ -1,0 +1,10 @@
+node_modules/
+.next/
+prisma/*.db
+prisma/*.db-journal
+.env
+.env.local
+tsconfig.tsbuildinfo
+smoobu_export_2_years/
+.DS_Store
+

@@ -1,0 +1,162 @@
+
+{
+  "nodes": [
+    {
+      "id": "home",
+      "type": "file",
+      "file": "00 - Index & Agent Memory/Home.md",
+      "x": 0,
+      "y": -320,
+      "width": 380,
+      "height": 220,
+      "color": "5"
+    },
+    {
+      "id": "guardrails",
+      "type": "file",
+      "file": "00 - Index & Agent Memory/Hard Rules & Guardrails.md",
+      "x": -440,
+      "y": -320,
+      "width": 360,
+      "height": 220,
+      "color": "1"
+    },
+    {
+      "id": "open-questions",
+      "type": "file",
+      "file": "00 - Index & Agent Memory/Open Questions & Unverified Assumptions.md",
+      "x": 460,
+      "y": -320,
+      "width": 380,
+      "height": 220,
+      "color": "3"
+    },
+    {
+      "id": "data-moc",
+      "type": "file",
+      "file": "03 - Data Model & Integrations/_MOC Data Model & Integrations.md",
+      "x": -440,
+      "y": 0,
+      "width": 360,
+      "height": 200,
+      "color": "3"
+    },
+    {
+      "id": "arch-moc",
+      "type": "file",
+      "file": "01 - Architecture & Flows/_MOC Architecture.md",
+      "x": 0,
+      "y": 0,
+      "width": 380,
+      "height": 200,
+      "color": "6"
+    },
+    {
+      "id": "pricing-moc",
+      "type": "file",
+      "file": "02 - Pricing Engine/_MOC Pricing Engine.md",
+      "x": 0,
+      "y": 280,
+      "width": 380,
+      "height": 200,
+      "color": "4"
+    },
+    {
+      "id": "publishing-moc",
+      "type": "file",
+      "file": "04 - Approval, Publishing & Audit/_MOC Approval & Publishing.md",
+      "x": 460,
+      "y": 280,
+      "width": 380,
+      "height": 200,
+      "color": "1"
+    },
+    {
+      "id": "ui-moc",
+      "type": "file",
+      "file": "05 - UI, UX & Themes/_MOC UI & Themes.md",
+      "x": -440,
+      "y": 280,
+      "width": 360,
+      "height": 200,
+      "color": "5"
+    },
+    {
+      "id": "ml-roadmap-moc",
+      "type": "file",
+      "file": "06 - Analytics, ML & Roadmap/_MOC Analytics, ML & Roadmap.md",
+      "x": 460,
+      "y": 0,
+      "width": 380,
+      "height": 200,
+      "color": "2"
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "fromNode": "home",
+      "fromSide": "left",
+      "toNode": "guardrails",
+      "toSide": "right",
+      "label": "Enforces"
+    },
+    {
+      "id": "e2",
+      "fromNode": "home",
+      "fromSide": "right",
+      "toNode": "open-questions",
+      "toSide": "left",
+      "label": "Tracks"
+    },
+    {
+      "id": "e3",
+      "fromNode": "home",
+      "fromSide": "bottom",
+      "toNode": "arch-moc",
+      "toSide": "top",
+      "label": "Structure"
+    },
+    {
+      "id": "e4",
+      "fromNode": "data-moc",
+      "fromSide": "right",
+      "toNode": "arch-moc",
+      "toSide": "left",
+      "label": "Ingests & maps"
+    },
+    {
+      "id": "e5",
+      "fromNode": "arch-moc",
+      "fromSide": "bottom",
+      "toNode": "pricing-moc",
+      "toSide": "top",
+      "label": "Feeds signals"
+    },
+    {
+      "id": "e6",
+      "fromNode": "pricing-moc",
+      "fromSide": "right",
+      "toNode": "publishing-moc",
+      "toSide": "left",
+      "label": "Routes recommendations"
+    },
+    {
+      "id": "e7",
+      "fromNode": "ml-roadmap-moc",
+      "fromSide": "left",
+      "toNode": "arch-moc",
+      "toSide": "right",
+      "label": "Analytics & release gates"
+    },
+    {
+      "id": "e8",
+      "fromNode": "ui-moc",
+      "fromSide": "right",
+      "toNode": "pricing-moc",
+      "toSide": "left",
+      "label": "Displays & reviews"
+    }
+  ]
+}
+

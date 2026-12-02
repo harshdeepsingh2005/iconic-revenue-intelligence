@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { authorizeRequest, checkRateLimit } from '@/lib/auth/session';
+import { authorizeActiveRequest, checkRateLimitAsync, getClientIp } from '@/lib/auth/session';
 import {
   approveRecommendations,
   editAndApproveRecommendation,
@@ -13,38 +13,38 @@ const ActionSchema = z.discriminatedUnion('action', [
   z.object({
     action: z.literal('approve'),
     ids: z.array(z.string().min(1)).min(1),
-    actor: z.string().min(1).default('operator@iconic-spaces.co.uk'),
+    actor: z.string().min(1).optional(),
   }),
   z.object({
     action: z.literal('edit_approve'),
     id: z.string().min(1),
     rate: z.number().finite().positive(),
     reason: z.string().max(240).optional(),
-    actor: z.string().min(1).default('operator@iconic-spaces.co.uk'),
+    actor: z.string().min(1).optional(),
   }),
   z.object({
     action: z.literal('reject'),
     id: z.string().min(1),
     reason: z.string().max(240).default('Rejected during manual review'),
-    actor: z.string().min(1).default('operator@iconic-spaces.co.uk'),
+    actor: z.string().min(1).optional(),
   }),
   z.object({
     action: z.literal('publish'),
     ids: z.array(z.string().min(1)).min(1),
     publishToChannels: z.boolean().default(false),
-    actor: z.string().min(1).default('operator@iconic-spaces.co.uk'),
+    actor: z.string().min(1).optional(),
   }),
   z.object({
     action: z.literal('rollback'),
     jobId: z.string().min(1),
-    actor: z.string().min(1).default('operator@iconic-spaces.co.uk'),
+    actor: z.string().min(1).optional(),
   }),
 ]);
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for') || 'local';
-    if (!checkRateLimit(`action:${ip}`, 90, 60000)) {
+    const rl = await checkRateLimitAsync(`action:${getClientIp(req)}`, 90, 60000);
+    if (!rl.allowed) {
       return NextResponse.json({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
     }
 
@@ -65,22 +65,27 @@ export async function POST(req: NextRequest) {
         ? 'edit_rates'
         : 'approve_recommendations';
 
-    const auth = authorizeRequest(req, requiredPerm);
+    const auth = await authorizeActiveRequest(req, requiredPerm);
     if (!auth.ok) {
       return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
     }
-    const actor = auth.actor.authenticated ? auth.actor.email : input.actor;
+
+    // Never trust client-supplied actor when session is authenticated
+    const actor = auth.actor.authenticated
+      ? auth.actor.email
+      : input.actor || auth.actor.email;
+    const orgId = auth.actor.organisationId;
 
     if (input.action === 'approve') {
-      const res = await approveRecommendations(input.ids, actor);
+      const res = await approveRecommendations(input.ids, actor, orgId);
       return NextResponse.json({ success: true, data: res });
     }
     if (input.action === 'edit_approve') {
-      const res = await editAndApproveRecommendation(input.id, input.rate, actor, input.reason);
+      const res = await editAndApproveRecommendation(input.id, input.rate, actor, input.reason, orgId);
       return NextResponse.json({ success: true, data: res });
     }
     if (input.action === 'reject') {
-      const res = await rejectRecommendation(input.id, actor, input.reason);
+      const res = await rejectRecommendation(input.id, actor, input.reason, orgId);
       return NextResponse.json({ success: true, data: res });
     }
     if (input.action === 'publish') {
@@ -88,11 +93,16 @@ export async function POST(req: NextRequest) {
         recommendationIds: input.ids,
         actor,
         publishToChannels: input.publishToChannels,
+        organisationId: orgId,
       });
       return NextResponse.json({ success: true, data: res });
     }
-    const res = await rollbackPublishingJob(input.jobId, actor);
-    return NextResponse.json({ success: true, data: res });
+    if (input.action === 'rollback') {
+      const res = await rollbackPublishingJob(input.jobId, actor, orgId);
+      return NextResponse.json({ success: true, data: res });
+    }
+
+    return NextResponse.json({ success: false, error: 'Unsupported action' }, { status: 400 });
   } catch (err: unknown) {
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : String(err) },
@@ -100,4 +110,3 @@ export async function POST(req: NextRequest) {
     );
   }
 }
-

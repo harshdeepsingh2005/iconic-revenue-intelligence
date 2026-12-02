@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { authorizeActiveRequest } from '@/lib/auth/session';
 
 export async function GET(req: NextRequest) {
   try {
+    const auth = await authorizeActiveRequest(req, 'view');
+    if (!auth.ok) {
+      return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
+    }
+    const orgId = auth.actor.organisationId;
+
     const { searchParams } = new URL(req.url);
     const propertyId = searchParams.get('propertyId') || undefined;
     const state = searchParams.get('state') || undefined;
@@ -10,6 +17,7 @@ export async function GET(req: NextRequest) {
 
     const recommendations = await db.pricingRecommendation.findMany({
       where: {
+        property: { organisationId: orgId },
         ...(propertyId && propertyId !== 'ALL' ? { propertyId } : {}),
         ...(state && state !== 'ALL' ? { lifecycleState: state } : {}),
       },
@@ -36,4 +44,3 @@ export async function GET(req: NextRequest) {
     );
   }
 }
-

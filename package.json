@@ -6,8 +6,9 @@
     "dev": "next dev -p 3002",
     "build": "next build",
     "start": "next start -p 3002",
-    "lint": "next lint",
+    "lint": "tsc --noEmit",
     "test": "vitest run",
+    "db:migrate:deploy": "prisma migrate deploy",
     "db:push": "prisma db push",
     "db:backfill": "tsx prisma/backfill.ts"
   },

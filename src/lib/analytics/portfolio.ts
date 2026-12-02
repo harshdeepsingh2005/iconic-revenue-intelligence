@@ -40,10 +40,13 @@ export interface PortfolioAnalyticsSummary {
  * Computes real historical KPIs from ingested PMS & Smoobu reservations.
  * Does not fabricate targets or missing payment records.
  */
-export async function getPortfolioAnalytics(): Promise<PortfolioAnalyticsSummary> {
+export async function getPortfolioAnalytics(
+  organisationId = 'org_iconic_spaces'
+): Promise<PortfolioAnalyticsSummary> {
   const [properties, reservations, blockedDates] = await Promise.all([
-    db.property.findMany({ orderBy: { name: 'asc' } }),
+    db.property.findMany({ where: { organisationId }, orderBy: { name: 'asc' } }),
     db.reservation.findMany({
+      where: { property: { organisationId } },
       select: {
         propertyId: true,
         source: true,
@@ -55,7 +58,7 @@ export async function getPortfolioAnalytics(): Promise<PortfolioAnalyticsSummary
         bookedAt: true,
       },
     }),
-    db.blockedDate.findMany(),
+    db.blockedDate.findMany({ where: { property: { organisationId } } }),
   ]);
 
   const now = new Date();

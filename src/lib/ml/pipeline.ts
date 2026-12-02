@@ -370,26 +370,30 @@ export function optimiseRateConstrained(params: {
  * - ADR / Demand: Ridge + Random Forest + Gradient Boosted Trees
  * - Cancellation Probability: Logistic + GBDT (Binomial Deviance)
  * - Nightly Occupancy: Logistic + Random Forest + GBDT (Binomial Deviance) with causal trailing momentum & POI relevance
- * - Multi-Horizon Forecast: SARIMAX-style AR(1,7,14) + Exogenous Seasonal/DOW/Holiday Forecaster
+ * - Multi-Horizon Forecast: Ridge-Autoregressive AR(1,7,14) + Exogenous Seasonal/DOW/Holiday Forecaster
  * - Event-Impact Estimation: Empirical difference-in-means
- * Note: Never calls PMS/OTA publishing; `activatePassing` promotes winning models to `Active` in-app inference only.
+ * Note: Never calls PMS/OTA publishing; trains candidates safely before archiving prior versions.
  */
-export async function trainAndBacktestAllModels(options?: { activatePassing?: boolean }) {
+export async function trainAndBacktestAllModels(options?: {
+  activatePassing?: boolean;
+  organisationId?: string;
+}) {
+  const organisationId = options?.organisationId || 'org_iconic_spaces';
   const activatePassing = options?.activatePassing ?? true;
   const now = new Date();
   const todayStr = toDateStr(now);
   const runTag = now.toISOString().slice(11, 19).replace(/:/g, '');
   const versionStamp = `ml-${todayStr}-${runTag}`;
   const [properties, reservations, holidays, attractionLinks, histSnapshots, featureCount] = await Promise.all([
-    db.property.findMany({ orderBy: { id: 'asc' } }),
-    db.reservation.findMany({ orderBy: { checkInDate: 'asc' } }),
+    db.property.findMany({ where: { organisationId }, orderBy: { id: 'asc' } }),
+    db.reservation.findMany({ where: { property: { organisationId } }, orderBy: { checkInDate: 'asc' } }),
     db.ukBankHoliday.findMany(),
-    db.propertyLocationRelevance.findMany({ where: { targetType: 'attraction' } }),
+    db.propertyLocationRelevance.findMany({ where: { targetType: 'attraction', property: { organisationId } } }),
     db.dailyRateSnapshot.findMany({
-      where: { stayDate: { lte: todayStr } },
+      where: { stayDate: { lte: todayStr }, property: { organisationId } },
       select: { propertyId: true, stayDate: true, rate: true },
     }),
-    db.propertyDateFeature.count(),
+    db.propertyDateFeature.count({ where: { property: { organisationId } } }),
   ]);
 
   const propMap = new Map(properties.map((p) => [p.id, p]));
@@ -410,11 +414,8 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
     throw new Error('Insufficient historical reservations (<40) for chronological ML training.');
   }
 
-  // Non-destructive model lineage: archive prior Active versions instead of deleting history
-  await db.modelVersion.updateMany({
-    where: { deploymentStatus: { in: ['Active', 'Shadow'] } },
-    data: { deploymentStatus: 'Archived' },
-  });
+  // Note: Prior Active/Shadow models are intentionally NOT archived here.
+  // They remain intact until candidate models finish training & validation.
 
   // 1. Booking-level chronological rows (for ADR Regression & Cancellation Prediction)
   const bookingRows = pastRes
@@ -667,7 +668,7 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
     });
   }
 
-  // --- D. SARIMAX-Style Autoregressive + Exogenous Portfolio Horizon Forecaster ---
+  // --- D. Ridge-Autoregressive AR(1,7,14) + Exogenous Portfolio Horizon Forecaster ---
   const dailyPortfolioSeries = calendarDays.map((ds, idx) => {
     let occCount = 0;
     for (const p of properties) occCount += propOccSeries.get(p.id)![idx];
@@ -754,11 +755,21 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
   }
   const elasticityResult = estimatePriceElasticity(elasticityObs);
 
+  // Safely archive prior models of the same organisation only AFTER all candidates are computed & validated
+  await db.modelVersion.updateMany({
+    where: {
+      organisationId,
+      deploymentStatus: { in: activatePassing ? ['Active', 'Shadow'] : ['Shadow'] },
+    },
+    data: { deploymentStatus: 'Archived' },
+  });
+
   const forecastModelRecord = await db.modelVersion.create({
     data: {
-      name: 'Iconic SARIMAX Autoregressive Horizon Forecaster',
-      modelFamily: 'RidgeRegression',
-      version: `${versionStamp}-sarimax`,
+      organisationId,
+      name: 'Iconic Ridge-Autoregressive Horizon Forecaster',
+      modelFamily: 'RidgeAutoregressiveForecast',
+      version: `${versionStamp}-ridge-ar`,
       targetMetric: 'occupancy_forecast',
       trainWindowStart: seriesSplit.train[0]?.date || todayStr,
       trainWindowEnd: seriesSplit.train[seriesSplit.train.length - 1]?.date || todayStr,
@@ -904,7 +915,7 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
       scope: `Portfolio (${properties.length} properties)`,
       outputsJson: JSON.stringify(horizonForecasts),
       metricsSummaryJson: JSON.stringify({ ...forecastMetrics, propertyForecasts, elasticity: elasticityResult }),
-      dataCoverageNotes: `${dailyPortfolioSeries.length} historical days evaluated with SARIMAX + ${properties.length} property-level GBDT forecasts.`,
+      dataCoverageNotes: `${dailyPortfolioSeries.length} historical days evaluated with Ridge-AR + ${properties.length} property-level GBDT forecasts.`,
     },
   });
 
@@ -1011,11 +1022,12 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
 
   await db.auditEvent.create({
     data: {
+      organisationId,
       actor: 'ml:advanced-trainer',
       action: 'ADVANCED_ML_SUITE_TRAINED_AND_STARTED',
       scopeType: 'MLPipeline',
       scopeId: versionStamp,
-      newValue: `ADR winner=${adrWinnerFamily} MAE £${adrCandidates[0].metrics.mae} (base £${adrBaselineMetrics.mae}); Cancel winner=${cancelCandidates[0].family} Brier ${cancelCandidates[0].metrics.brierScore}; Occ winner=${occCandidates[0].family} Brier ${occCandidates[0].metrics.brierScore}; SARIMAX MAE ${forecastMetrics.mae}`,
+      newValue: `ADR winner=${adrWinnerFamily} MAE £${adrCandidates[0].metrics.mae} (base £${adrBaselineMetrics.mae}); Cancel winner=${cancelCandidates[0].family} Brier ${cancelCandidates[0].metrics.brierScore}; Occ winner=${occCandidates[0].family} Brier ${occCandidates[0].metrics.brierScore}; Ridge-AR MAE ${forecastMetrics.mae}`,
     },
   });
 
@@ -1046,4 +1058,118 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
       localEventEvidence: 'InsufficientData',
     },
   };
+}
+
+/**
+ * Transactionally promotes a validated Candidate/Shadow ModelVersion to Active,
+ * preserving full history and archiving any competing Active model for the same target & org.
+ */
+export async function promoteModelVersion(
+  modelId: string,
+  actor: string,
+  organisationId = 'org_iconic_spaces'
+) {
+  return db.$transaction(async (tx) => {
+    const target = await tx.modelVersion.findFirst({
+      where: { id: modelId, organisationId },
+    });
+    if (!target) {
+      throw new Error('ModelVersion not found for your organisation.');
+    }
+    if (target.sampleCount < 40) {
+      throw new Error(`Model ${target.name} has insufficient sampleCount (${target.sampleCount} < 40) for promotion.`);
+    }
+
+    await tx.modelVersion.updateMany({
+      where: {
+        organisationId,
+        targetMetric: target.targetMetric,
+        deploymentStatus: 'Active',
+        id: { not: target.id },
+      },
+      data: { deploymentStatus: 'Archived' },
+    });
+
+    const promoted = await tx.modelVersion.update({
+      where: { id: target.id },
+      data: {
+        deploymentStatus: 'Active',
+        promotedBy: actor,
+        promotedAt: new Date(),
+      },
+    });
+
+    await tx.auditEvent.create({
+      data: {
+        organisationId,
+        actor,
+        action: 'MODEL_PROMOTED_TO_ACTIVE',
+        scopeType: 'ModelVersion',
+        scopeId: promoted.id,
+        previousValue: target.deploymentStatus,
+        newValue: `${promoted.name} (${promoted.version}) -> Active`,
+      },
+    });
+
+    return promoted;
+  });
+}
+
+/**
+ * Safely rolls back an Active/Shadow ModelVersion to RolledBack and restores
+ * the most recent Archived validated replacement if one exists.
+ */
+export async function rollbackModelVersion(
+  modelId: string,
+  actor: string,
+  organisationId = 'org_iconic_spaces'
+) {
+  return db.$transaction(async (tx) => {
+    const target = await tx.modelVersion.findFirst({
+      where: { id: modelId, organisationId },
+    });
+    if (!target) {
+      throw new Error('ModelVersion not found for your organisation.');
+    }
+
+    const rolled = await tx.modelVersion.update({
+      where: { id: target.id },
+      data: { deploymentStatus: 'RolledBack' },
+    });
+
+    let restoredId: string | null = null;
+    if (target.deploymentStatus === 'Active') {
+      const fallback = await tx.modelVersion.findFirst({
+        where: {
+          organisationId,
+          targetMetric: target.targetMetric,
+          deploymentStatus: 'Archived',
+          sampleCount: { gte: 40 },
+          id: { not: target.id },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (fallback) {
+        await tx.modelVersion.update({
+          where: { id: fallback.id },
+          data: { deploymentStatus: 'Active', promotedBy: actor, promotedAt: new Date() },
+        });
+        restoredId = fallback.id;
+      }
+    }
+
+    await tx.auditEvent.create({
+      data: {
+        organisationId,
+        actor,
+        action: 'MODEL_ROLLED_BACK',
+        scopeType: 'ModelVersion',
+        scopeId: rolled.id,
+        previousValue: target.deploymentStatus,
+        newValue: `RolledBack${restoredId ? ` (restored ${restoredId})` : ''}`,
+      },
+    });
+
+    return { rolled, restoredId };
+  });
 }

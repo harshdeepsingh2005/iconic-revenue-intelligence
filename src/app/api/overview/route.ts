@@ -1,11 +1,18 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { authorizeActiveRequest } from '@/lib/auth/session';
 import { getPortfolioAnalytics } from '@/lib/analytics/portfolio';
 import { isPmsBridgeConfigured } from '@/lib/pms-client';
 import { isGlobalEmergencyPauseActive } from '@/lib/publishing/service';
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
+    const auth = await authorizeActiveRequest(req, 'view');
+    if (!auth.ok) {
+      return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
+    }
+    const orgId = auth.actor.organisationId;
+
     const [
       analytics,
       emergencyPause,
@@ -17,24 +24,28 @@ export async function GET() {
       propertiesWithPolicy,
       holidays,
     ] = await Promise.all([
-      getPortfolioAnalytics(),
-      isGlobalEmergencyPauseActive(),
-      db.pricingRun.findFirst({ orderBy: { startedAt: 'desc' } }),
+      getPortfolioAnalytics(orgId),
+      isGlobalEmergencyPauseActive(orgId),
+      db.pricingRun.findFirst({ where: { organisationId: orgId }, orderBy: { startedAt: 'desc' } }),
       db.systemConfig.findUnique({ where: { key: 'lastBackfillAt' } }),
       db.pricingRecommendation.groupBy({
         by: ['lifecycleState'],
+        where: { property: { organisationId: orgId } },
         _count: { _all: true },
       }),
       db.publishingJob.findMany({
+        where: { property: { organisationId: orgId } },
         include: { property: { select: { name: true, code: true } } },
         orderBy: { createdAt: 'desc' },
         take: 40,
       }),
       db.auditEvent.findMany({
+        where: { organisationId: orgId },
         orderBy: { createdAt: 'desc' },
         take: 40,
       }),
       db.property.findMany({
+        where: { organisationId: orgId },
         include: { policy: true },
         orderBy: { name: 'asc' },
       }),
@@ -68,4 +79,3 @@ export async function GET() {
     );
   }
 }
-

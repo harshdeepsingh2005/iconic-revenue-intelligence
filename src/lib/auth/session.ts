@@ -2,7 +2,12 @@ import crypto from 'crypto';
 import { NextRequest } from 'next/server';
 import { db } from '@/lib/db';
 
-export type UserRole = 'Admin' | 'RevenueManager' | 'Operator' | 'Viewer';
+export const USER_ROLES = ['Admin', 'RevenueManager', 'Operator', 'Viewer'] as const;
+export type UserRole = (typeof USER_ROLES)[number];
+
+export function isValidUserRole(role: unknown): role is UserRole {
+  return typeof role === 'string' && (USER_ROLES as readonly string[]).includes(role);
+}
 
 export type Permission =
   | 'view'
@@ -14,7 +19,8 @@ export type Permission =
   | 'toggle_auto_publish'
   | 'emergency_pause'
   | 'manage_models'
-  | 'manage_users';
+  | 'manage_users'
+  | 'sync_pms';
 
 const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
   Admin: new Set([
@@ -28,6 +34,7 @@ const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
     'emergency_pause',
     'manage_models',
     'manage_users',
+    'sync_pms',
   ]),
   RevenueManager: new Set([
     'view',
@@ -39,13 +46,9 @@ const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
     'toggle_auto_publish',
     'emergency_pause',
     'manage_models',
+    'sync_pms',
   ]),
-  Operator: new Set([
-    'view',
-    'run_pricing',
-    'approve_recommendations',
-    'edit_rates',
-  ]),
+  Operator: new Set(['view', 'run_pricing', 'approve_recommendations', 'edit_rates']),
   Viewer: new Set(['view']),
 };
 
@@ -54,8 +57,32 @@ export function hasPermission(role: string, permission: Permission): boolean {
   return perms ? perms.has(permission) : false;
 }
 
-function getSessionSecret(): string {
-  return process.env.SESSION_SECRET || process.env.PMS_API_SECRET || 'local-dev-iconic-session-secret-only';
+export function isAuthEnforced(): boolean {
+  return process.env.NODE_ENV === 'production' || process.env.ENFORCE_AUTH === 'true';
+}
+
+export function isDevRoleSwitchAllowed(): boolean {
+  return (
+    process.env.NODE_ENV !== 'production' &&
+    process.env.ENFORCE_AUTH !== 'true' &&
+    process.env.ALLOW_DEV_ROLE_SWITCH !== 'false'
+  );
+}
+
+// Ephemeral per-process dev secret generated once if SESSION_SECRET is unset outside production
+const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString('hex');
+
+export function getSessionSecret(): string {
+  const configured = process.env.SESSION_SECRET?.trim();
+  if (process.env.NODE_ENV === 'production') {
+    if (!configured || configured.length < 32) {
+      throw new Error(
+        'SECURITY_CONFIG_ERROR: SESSION_SECRET must be set to at least 32 characters in production.'
+      );
+    }
+    return configured;
+  }
+  return configured && configured.length >= 16 ? configured : EPHEMERAL_DEV_SECRET;
 }
 
 export interface SessionActor {
@@ -65,11 +92,25 @@ export interface SessionActor {
   role: UserRole;
   organisationId: string;
   authenticated: boolean;
+  tokenVersion?: number;
 }
 
-export function signSessionToken(payload: Omit<SessionActor, 'authenticated'>): string {
+export function signSessionToken(
+  payload: Omit<SessionActor, 'authenticated'>,
+  ttlMs = 7 * 86400000
+): string {
+  const now = Date.now();
   const body = Buffer.from(
-    JSON.stringify({ ...payload, iat: Date.now(), exp: Date.now() + 7 * 86400000 })
+    JSON.stringify({
+      userId: payload.userId,
+      email: payload.email,
+      name: payload.name,
+      role: payload.role,
+      organisationId: payload.organisationId,
+      tokenVersion: payload.tokenVersion ?? 0,
+      iat: now,
+      exp: now + ttlMs,
+    })
   ).toString('base64url');
   const sig = crypto.createHmac('sha256', getSessionSecret()).update(body).digest('base64url');
   return `${body}.${sig}`;
@@ -77,28 +118,55 @@ export function signSessionToken(payload: Omit<SessionActor, 'authenticated'>): 
 
 export function verifySessionToken(token: string | undefined | null): SessionActor | null {
   if (!token || !token.includes('.')) return null;
-  const [body, sig] = token.split('.');
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
   if (!body || !sig) return null;
-  const expected = crypto.createHmac('sha256', getSessionSecret()).update(body).digest('base64url');
+
+  let secret: string;
+  try {
+    secret = getSessionSecret();
+  } catch {
+    return null;
+  }
+
+  const expected = crypto.createHmac('sha256', secret).update(body).digest('base64url');
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
   try {
     const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf-8')) as {
-      userId: string;
-      email: string;
-      name: string;
-      role: UserRole;
-      organisationId: string;
-      exp: number;
+      userId?: unknown;
+      email?: unknown;
+      name?: unknown;
+      role?: unknown;
+      organisationId?: unknown;
+      exp?: unknown;
+      iat?: unknown;
+      tokenVersion?: unknown;
     };
-    if (!parsed.exp || parsed.exp < Date.now()) return null;
+    if (
+      typeof parsed.userId !== 'string' ||
+      typeof parsed.email !== 'string' ||
+      typeof parsed.name !== 'string' ||
+      !isValidUserRole(parsed.role) ||
+      typeof parsed.organisationId !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp < Date.now()
+    ) {
+      return null;
+    }
+    if (typeof parsed.iat === 'number' && parsed.iat > Date.now() + 60_000) {
+      return null;
+    }
     return {
       userId: parsed.userId,
       email: parsed.email,
       name: parsed.name,
       role: parsed.role,
       organisationId: parsed.organisationId,
+      tokenVersion: typeof parsed.tokenVersion === 'number' ? parsed.tokenVersion : 0,
       authenticated: true,
     };
   } catch {
@@ -121,17 +189,65 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, target);
 }
 
+export function verifyCsrfOrigin(req: NextRequest): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+
+  const hasSessionCookie = Boolean(req.cookies.get('iconic_session')?.value);
+  if (!hasSessionCookie && process.env.NODE_ENV !== 'production') {
+    return true;
+  }
+
+  const origin = req.headers.get('origin');
+  const host = req.headers.get('host');
+  const allowedAppUrl = process.env.NEXT_PUBLIC_APP_URL?.trim();
+
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host;
+      if (host && originHost === host) return true;
+      if (allowedAppUrl && new URL(allowedAppUrl).host === originHost) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  // Fallback to sec-fetch-site when Origin header is omitted
+  const secFetchSite = req.headers.get('sec-fetch-site');
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+    return false;
+  }
+  return true;
+}
+
+export function getClientIp(req: NextRequest): string {
+  if (process.env.TRUST_PROXY === 'true') {
+    const forwarded = req.headers.get('x-forwarded-for');
+    if (forwarded) {
+      return forwarded.split(',')[0].trim() || 'unknown';
+    }
+    const realIp = req.headers.get('x-real-ip');
+    if (realIp) return realIp.trim();
+  }
+  return 'direct-client';
+}
+
 /**
  * Resolves the calling actor from signed `iconic_session` cookie.
- * In local non-enforced dev mode, unauthenticated requests default to `Operator` (cannot publish/auto-publish/manage models)
- * unless `ENFORCE_AUTH=true` or `NODE_ENV=production`.
+ * Fails closed whenever `NODE_ENV === 'production'` or `ENFORCE_AUTH === 'true'`.
  */
 export function resolveRequestActor(req: NextRequest): SessionActor | null {
+  if (process.env.NODE_ENV === 'production') {
+    // Ensure production configuration is valid before accepting any session
+    getSessionSecret();
+  }
+
   const cookieToken = req.cookies.get('iconic_session')?.value;
   const verified = verifySessionToken(cookieToken);
   if (verified) return verified;
 
-  if (process.env.ENFORCE_AUTH === 'true') {
+  if (isAuthEnforced()) {
     return null;
   }
 
@@ -145,13 +261,24 @@ export function resolveRequestActor(req: NextRequest): SessionActor | null {
   };
 }
 
+/**
+ * Synchronous RBAC check (for contexts without DB user-lookup; prefer `authorizeActiveRequest` in API routes).
+ */
 export function authorizeRequest(
   req: NextRequest,
   permission: Permission
 ): { ok: true; actor: SessionActor } | { ok: false; status: 401 | 403; error: string } {
-  const actor = resolveRequestActor(req);
+  let actor: SessionActor | null;
+  try {
+    actor = resolveRequestActor(req);
+  } catch {
+    return { ok: false, status: 401, error: 'Server authentication configuration error.' };
+  }
   if (!actor) {
     return { ok: false, status: 401, error: 'Authentication required. Please sign in.' };
+  }
+  if (!verifyCsrfOrigin(req)) {
+    return { ok: false, status: 403, error: 'CSRF origin check failed.' };
   }
   if (!hasPermission(actor.role, permission)) {
     return {
@@ -163,7 +290,70 @@ export function authorizeRequest(
   return { ok: true, actor };
 }
 
+/**
+ * Full server-side authorization: validates session, CSRF origin, DB user active status,
+ * current DB role (revoking stale elevated tokens immediately), and RBAC permission.
+ */
+export async function authorizeActiveRequest(
+  req: NextRequest,
+  permission: Permission
+): Promise<{ ok: true; actor: SessionActor } | { ok: false; status: 401 | 403 | 500; error: string }> {
+  let actor: SessionActor | null;
+  try {
+    actor = resolveRequestActor(req);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      error: err instanceof Error ? err.message : 'Server authentication configuration error.',
+    };
+  }
+
+  if (!actor) {
+    return { ok: false, status: 401, error: 'Authentication required. Please sign in.' };
+  }
+  if (!verifyCsrfOrigin(req)) {
+    return { ok: false, status: 403, error: 'CSRF origin verification failed.' };
+  }
+
+  if (actor.authenticated) {
+    const dbUser = await db.user.findUnique({
+      where: { id: actor.userId },
+      select: { id: true, email: true, name: true, role: true, organisationId: true, isActive: true },
+    });
+    if (!dbUser || !dbUser.isActive || dbUser.organisationId !== actor.organisationId) {
+      return { ok: false, status: 401, error: 'Session revoked or user account is inactive.' };
+    }
+    if (!isValidUserRole(dbUser.role)) {
+      return { ok: false, status: 403, error: 'User role is invalid.' };
+    }
+    actor = {
+      userId: dbUser.id,
+      email: dbUser.email,
+      name: dbUser.name,
+      role: dbUser.role,
+      organisationId: dbUser.organisationId,
+      authenticated: true,
+    };
+  }
+
+  if (!hasPermission(actor.role, permission)) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Role '${actor.role}' lacks '${permission}' permission. Sign in as RevenueManager or Admin.`,
+    };
+  }
+
+  return { ok: true, actor };
+}
+
 export async function ensureDefaultOrgAndUsers() {
+  // Never seed shared development accounts or default passwords in production
+  if (process.env.NODE_ENV === 'production') {
+    return;
+  }
+
   await db.organisation.upsert({
     where: { id: 'org_iconic_spaces' },
     create: {
@@ -176,12 +366,16 @@ export async function ensureDefaultOrgAndUsers() {
     update: {},
   });
 
+  if (process.env.ALLOW_DEV_SEED === 'false') return;
+
   const defaults: Array<{ id: string; email: string; name: string; role: UserRole }> = [
     { id: 'usr_admin', email: 'admin@iconic-spaces.co.uk', name: 'Marcus Vance (Admin)', role: 'Admin' },
     { id: 'usr_rev_mgr', email: 'revenue@iconic-spaces.co.uk', name: 'Head of Revenue', role: 'RevenueManager' },
     { id: 'usr_operator', email: 'operator@iconic-spaces.co.uk', name: 'Pricing Operator', role: 'Operator' },
     { id: 'usr_viewer', email: 'viewer@iconic-spaces.co.uk', name: 'Portfolio Analyst', role: 'Viewer' },
   ];
+
+  const devPassword = process.env.DEV_SEED_PASSWORD || 'iconic-local-dev-2026';
 
   for (const u of defaults) {
     const existing = await db.user.findUnique({ where: { email: u.email } });
@@ -193,7 +387,7 @@ export async function ensureDefaultOrgAndUsers() {
           email: u.email,
           name: u.name,
           role: u.role,
-          passwordHash: hashPassword('iconic-local-dev-2026'),
+          passwordHash: hashPassword(devPassword),
           isActive: true,
         },
       });
@@ -201,7 +395,7 @@ export async function ensureDefaultOrgAndUsers() {
   }
 }
 
-// ponytail: single-process sliding-window rate limiter; upgrade to Redis/Upstash for multi-instance SaaS.
+// Local development fallback sliding-window bucket map (used when UPSTASH_REDIS_REST_URL is not configured)
 const buckets = new Map<string, { count: number; resetAt: number }>();
 
 export function checkRateLimit(key: string, maxRequests = 60, windowMs = 60000): boolean {
@@ -216,3 +410,41 @@ export function checkRateLimit(key: string, maxRequests = 60, windowMs = 60000):
   return true;
 }
 
+/**
+ * Shared rate limiter using Upstash Redis REST API when configured,
+ * with a clearly bounded local in-memory fallback for single-node dev/test.
+ */
+export async function checkRateLimitAsync(
+  key: string,
+  maxRequests = 60,
+  windowMs = 60000
+): Promise<{ allowed: boolean; backend: 'redis' | 'memory' }> {
+  const redisUrl = process.env.UPSTASH_REDIS_REST_URL?.trim();
+  const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+
+  if (redisUrl && redisToken) {
+    try {
+      const bucketKey = `rl:${key}:${Math.floor(Date.now() / windowMs)}`;
+      const res = await fetch(`${redisUrl.replace(/\/$/, '')}/pipeline`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${redisToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify([
+          ['INCR', bucketKey],
+          ['PEXPIRE', bucketKey, windowMs],
+        ]),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as Array<{ result?: number }>;
+        const count = Number(data?.[0]?.result ?? 1);
+        return { allowed: count <= maxRequests, backend: 'redis' };
+      }
+    } catch {
+      // Fail over to in-memory limiter if Redis transport blips
+    }
+  }
+
+  return { allowed: checkRateLimit(key, maxRequests, windowMs), backend: 'memory' };
+}

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { authorizeRequest, checkRateLimit } from '@/lib/auth/session';
+import { authorizeActiveRequest, checkRateLimitAsync, getClientIp } from '@/lib/auth/session';
 import { runPricingEngine } from '@/lib/pricing-engine/runner';
 
 const RunSchema = z.object({
@@ -12,11 +12,11 @@ const RunSchema = z.object({
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for') || 'local';
-    if (!checkRateLimit(`pricing-run:${ip}`, 30, 60000)) {
+    const rl = await checkRateLimitAsync(`pricing-run:${getClientIp(req)}`, 20, 60000);
+    if (!rl.allowed) {
       return NextResponse.json({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
     }
-    const auth = authorizeRequest(req, 'run_pricing');
+    const auth = await authorizeActiveRequest(req, 'run_pricing');
     if (!auth.ok) {
       return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
     }
@@ -31,7 +31,8 @@ export async function POST(req: NextRequest) {
 
     const run = await runPricingEngine({
       ...parsed.data,
-      actor: auth.actor.authenticated ? auth.actor.email : parsed.data.actor,
+      organisationId: auth.actor.organisationId,
+      actor: auth.actor.authenticated ? auth.actor.email : parsed.data.actor || auth.actor.email,
     });
     return NextResponse.json({ success: true, data: run });
   } catch (err: unknown) {
@@ -41,4 +42,3 @@ export async function POST(req: NextRequest) {
     );
   }
 }
-

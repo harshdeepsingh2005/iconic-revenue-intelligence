@@ -46,7 +46,9 @@ export async function runPricingEngine(options?: {
   propertyIds?: string[];
   horizonDays?: number;
   actor?: string;
+  organisationId?: string;
 }) {
+  const organisationId = options?.organisationId || 'org_iconic_spaces';
   const horizonDays = Math.min(90, Math.max(1, options?.horizonDays ?? 30));
   const actor = options?.actor || 'system:pricing-run';
   const now = new Date();
@@ -61,6 +63,7 @@ export async function runPricingEngine(options?: {
 
   const run = await db.pricingRun.create({
     data: {
+      organisationId,
       ruleSetVersion: RULE_SET_VERSION,
       horizonDays,
       status: 'Running',
@@ -72,7 +75,9 @@ export async function runPricingEngine(options?: {
     const [properties, holidays, snapshots, reservations, blockedDates, analytics, lastBackfill, mlSuite, holidayImpact, relLinks] =
       await Promise.all([
         db.property.findMany({
-          where: scopedIds ? { id: { in: scopedIds } } : { status: 'Active' },
+          where: scopedIds
+            ? { organisationId, id: { in: scopedIds } }
+            : { organisationId, status: 'Active' },
           include: { policy: true },
           orderBy: { name: 'asc' },
         }),
@@ -80,6 +85,7 @@ export async function runPricingEngine(options?: {
         db.dailyRateSnapshot.findMany({
           where: {
             stayDate: { gte: todayStr, lte: toDateStr(horizonEnd) },
+            property: { organisationId },
             ...(scopedIds ? { propertyId: { in: scopedIds } } : {}),
           },
         }),
@@ -88,6 +94,7 @@ export async function runPricingEngine(options?: {
             status: { not: 'Cancelled' },
             checkOutDate: { gte: now },
             checkInDate: { lte: horizonEnd },
+            property: { organisationId },
             ...(scopedIds ? { propertyId: { in: scopedIds } } : {}),
           },
           select: { propertyId: true, checkInDate: true, checkOutDate: true, status: true },
@@ -96,15 +103,16 @@ export async function runPricingEngine(options?: {
           where: {
             endDate: { gte: now },
             startDate: { lte: horizonEnd },
+            property: { organisationId },
             ...(scopedIds ? { propertyId: { in: scopedIds } } : {}),
           },
           select: { propertyId: true, startDate: true, endDate: true },
         }),
-        getPortfolioAnalytics(),
+        getPortfolioAnalytics(organisationId),
         db.systemConfig.findUnique({ where: { key: 'lastBackfillAt' } }),
         loadActiveMlSuite(),
         db.eventImpactEstimate.findUnique({ where: { scopeKey: 'portfolio::uk_bank_holiday' } }),
-        db.propertyLocationRelevance.findMany({ where: { targetType: 'attraction' } }),
+        db.propertyLocationRelevance.findMany({ where: { targetType: 'attraction', property: { organisationId } } }),
       ]);
 
     const attractionScoreMap = new Map<string, number>();

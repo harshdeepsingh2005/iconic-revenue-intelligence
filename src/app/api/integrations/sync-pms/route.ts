@@ -1,5 +1,6 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { authorizeActiveRequest, checkRateLimitAsync, getClientIp } from '@/lib/auth/session';
 import { fetchPmsSnapshot, isPmsBridgeConfigured } from '@/lib/pms-client';
 
 interface PmsSnapshotPayload {
@@ -22,8 +23,19 @@ interface PmsSnapshotPayload {
   }>;
 }
 
-export async function POST() {
+export async function POST(req: NextRequest) {
   try {
+    const rl = await checkRateLimitAsync(`sync-pms:${getClientIp(req)}`, 10, 60000);
+    if (!rl.allowed) {
+      return NextResponse.json({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
+    }
+
+    const auth = await authorizeActiveRequest(req, 'sync_pms');
+    if (!auth.ok) {
+      return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
+    }
+    const orgId = auth.actor.organisationId;
+
     if (!isPmsBridgeConfigured()) {
       return NextResponse.json(
         {
@@ -39,10 +51,19 @@ export async function POST() {
     const props = snapshot.properties || [];
 
     for (const p of props) {
+      const existing = await db.property.findUnique({
+        where: { id: p.id },
+        select: { organisationId: true },
+      });
+      if (existing && existing.organisationId !== orgId) {
+        continue; // Prevent cross-tenant property overwrite
+      }
+
       await db.property.upsert({
         where: { id: p.id },
         create: {
           id: p.id,
+          organisationId: orgId,
           code: p.code,
           name: p.name,
           type: p.type,
@@ -75,17 +96,18 @@ export async function POST() {
     }
 
     await db.systemConfig.upsert({
-      where: { key: 'lastBackfillAt' },
-      create: { key: 'lastBackfillAt', value: new Date().toISOString() },
+      where: { key: `lastBackfillAt:${orgId}` },
+      create: { key: `lastBackfillAt:${orgId}`, value: new Date().toISOString() },
       update: { value: new Date().toISOString() },
     });
 
     await db.auditEvent.create({
       data: {
-        actor: 'operator:pms-sync',
+        organisationId: orgId,
+        actor: auth.actor.email,
         action: 'LIVE_PMS_SNAPSHOT_SYNCED',
         scopeType: 'PMS',
-        scopeId: 'org_iconic_spaces',
+        scopeId: orgId,
         details: JSON.stringify({ propertiesSynced: props.length, generatedAt: snapshot.generatedAt }),
       },
     });
@@ -101,4 +123,3 @@ export async function POST() {
     );
   }
 }
-

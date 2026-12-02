@@ -724,17 +724,29 @@ export function OperatorAuthGovernanceCard({
 }) {
   const [actor, setActor] = useState<{ name: string; email: string; role: string; authenticated: boolean } | null>(null);
   const [users, setUsers] = useState<Array<{ id: string; email: string; name: string; role: string }>>([]);
+  const [devSwitchAllowed, setDevSwitchAllowed] = useState(false);
+  const [enforceAuth, setEnforceAuth] = useState(true);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const loadAuth = useCallback(async () => {
     const res = await fetch('/api/auth', { cache: 'no-store' });
     const json = (await res.json()) as {
       success?: boolean;
-      data?: { actor: typeof actor; users: typeof users };
+      data?: {
+        actor: typeof actor;
+        users: typeof users;
+        enforceAuth?: boolean;
+        devRoleSwitchAllowed?: boolean;
+      };
     };
     if (json.success && json.data) {
       setActor(json.data.actor);
-      setUsers(json.data.users);
+      setUsers(json.data.users || []);
+      setEnforceAuth(Boolean(json.data.enforceAuth));
+      setDevSwitchAllowed(Boolean(json.data.devRoleSwitchAllowed));
     }
   }, []);
 
@@ -744,11 +756,52 @@ export function OperatorAuthGovernanceCard({
 
   const switchRole = async (role: string) => {
     setBusy(true);
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'switch_role', role }),
+      });
+      const j = (await res.json()) as { success?: boolean; error?: string };
+      if (!j.success) setAuthError(j.error || 'Role switch rejected');
+      await loadAuth();
+      onRoleChanged?.();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'login', email, password }),
+      });
+      const j = (await res.json()) as { success?: boolean; error?: string };
+      if (!j.success) {
+        setAuthError(j.error || 'Sign in failed');
+      } else {
+        setPassword('');
+        await loadAuth();
+        onRoleChanged?.();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    setBusy(true);
     try {
       await fetch('/api/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'switch_role', role }),
+        body: JSON.stringify({ action: 'logout' }),
       });
       await loadAuth();
       onRoleChanged?.();
@@ -766,37 +819,95 @@ export function OperatorAuthGovernanceCard({
         <div>
           <h4 className="text-sm font-bold">Operator Session &amp; Role-Based Access Control (RBAC)</h4>
           <p className="text-xs" style={{ color: 'var(--on-surface-variant)' }}>
-            Active session: <strong>{actor?.name || 'Loading...'}</strong> ({actor?.role || '—'}){' '}
-            {actor?.authenticated ? '· Signed HMAC Cookie' : '· Default Operator Scope'}
+            Active session: <strong>{actor?.name || 'Unauthenticated'}</strong> ({actor?.role || 'None'}){' '}
+            {actor?.authenticated
+              ? '· Signed HttpOnly Cookie'
+              : enforceAuth
+              ? '· Auth Enforced (Fail-Closed)'
+              : '· Local Dev Scope'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          {(['Admin', 'RevenueManager', 'Operator', 'Viewer'] as const).map((r) => (
+          {devSwitchAllowed &&
+            (['Admin', 'RevenueManager', 'Operator', 'Viewer'] as const).map((r) => (
+              <button
+                key={r}
+                disabled={busy}
+                onClick={() => void switchRole(r)}
+                className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border"
+                style={{
+                  backgroundColor: actor?.role === r ? 'var(--secondary-container)' : 'var(--surface-container-low)',
+                  borderColor: actor?.role === r ? 'var(--secondary-container)' : 'var(--card-border)',
+                  color: actor?.role === r ? 'var(--on-secondary)' : 'var(--on-surface-variant)',
+                }}
+              >
+                {r}
+              </button>
+            ))}
+          {actor?.authenticated && (
             <button
-              key={r}
               disabled={busy}
-              onClick={() => void switchRole(r)}
+              onClick={() => void handleLogout()}
               className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border"
               style={{
-                backgroundColor: actor?.role === r ? 'var(--secondary-container)' : 'var(--surface-container-low)',
-                borderColor: actor?.role === r ? 'var(--secondary-container)' : 'var(--card-border)',
-                color: actor?.role === r ? 'var(--on-secondary)' : 'var(--on-surface-variant)',
+                backgroundColor: 'var(--surface-container-low)',
+                borderColor: 'var(--card-border)',
+                color: 'var(--on-surface)',
               }}
             >
-              {r}
+              Sign Out
             </button>
-          ))}
+          )}
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-[11px]">
-        {users.map((u) => (
-          <div key={u.id} className="p-2.5 rounded-lg border" style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}>
-            <div className="font-bold">{u.role}</div>
-            <div className="truncate" style={{ color: 'var(--on-surface-variant)' }}>{u.email}</div>
-          </div>
-        ))}
-      </div>
+      {!actor?.authenticated && (
+        <form onSubmit={(e) => void handleLogin(e)} className="flex flex-wrap items-center gap-2">
+          <input
+            type="email"
+            required
+            placeholder="Operator email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg text-xs border"
+            style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+          />
+          <input
+            type="password"
+            required
+            placeholder="Password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="px-2.5 py-1.5 rounded-lg text-xs border"
+            style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+          />
+          <button
+            type="submit"
+            disabled={busy}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold"
+            style={{ backgroundColor: 'var(--secondary-container)', color: 'var(--on-secondary)' }}
+          >
+            Sign In
+          </button>
+        </form>
+      )}
+
+      {authError && (
+        <div className="text-xs font-medium" style={{ color: 'var(--error)' }}>
+          {authError}
+        </div>
+      )}
+
+      {users.length > 0 && (
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-[11px]">
+          {users.map((u) => (
+            <div key={u.id} className="p-2.5 rounded-lg border" style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}>
+              <div className="font-bold">{u.role}</div>
+              <div className="truncate" style={{ color: 'var(--on-surface-variant)' }}>{u.email}</div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

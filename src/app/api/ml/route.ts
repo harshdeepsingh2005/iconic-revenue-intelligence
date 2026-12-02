@@ -1,14 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
-import { authorizeRequest, checkRateLimit } from '@/lib/auth/session';
+import { authorizeActiveRequest, checkRateLimitAsync, getClientIp } from '@/lib/auth/session';
 import { getExternalSignalReadiness, syncLocalAttractionsAndBankHolidayEvents } from '@/lib/demand/live-demand';
 import { buildPropertyDateFeatures } from '@/lib/demand/features';
-import { trainAndBacktestAllModels } from '@/lib/ml/pipeline';
+import {
+  promoteModelVersion,
+  rollbackModelVersion,
+  trainAndBacktestAllModels,
+} from '@/lib/ml/pipeline';
 import { processPendingPmsEvents, replayPmsEvent } from '@/lib/events/pms-inbox';
 import { refreshIntegrationConfigsSnapshot } from '@/lib/providers/adapters';
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
+    const auth = await authorizeActiveRequest(req, 'view');
+    if (!auth.ok) {
+      return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
+    }
+    const orgId = auth.actor.organisationId;
+
     const [
       models,
       latestForecast,
@@ -26,12 +36,13 @@ export async function GET() {
       competitorObsCount,
       forecastCount,
     ] = await Promise.all([
-      db.modelVersion.findMany({ orderBy: { createdAt: 'desc' }, take: 30 }),
-      db.forecastRun.findFirst({ orderBy: { generatedAt: 'desc' } }),
-      db.eventImpactEstimate.findMany({ orderBy: { computedAt: 'desc' } }),
+      db.modelVersion.findMany({ where: { organisationId: orgId }, orderBy: { createdAt: 'desc' }, take: 30 }),
+      db.forecastRun.findFirst({ where: { organisationId: orgId }, orderBy: { generatedAt: 'desc' } }),
+      db.eventImpactEstimate.findMany({ where: { organisationId: orgId }, orderBy: { computedAt: 'desc' } }),
       db.localAttraction.findMany({ orderBy: { capacity: 'desc' } }),
       db.localEvent.findMany({ orderBy: { startAt: 'asc' }, take: 40 }),
       db.propertyLocationRelevance.findMany({
+        where: { property: { organisationId: orgId } },
         include: {
           property: { select: { name: true, city: true, coordinateStatus: true, latitude: true, longitude: true } },
           attraction: { select: { name: true, category: true, isProxySignal: true, latitude: true, longitude: true } },
@@ -40,23 +51,24 @@ export async function GET() {
         orderBy: { relevanceScore: 'desc' },
         take: 40,
       }),
-      db.pmsDomainEventInbox.findMany({ orderBy: { receivedAt: 'desc' }, take: 25 }),
-      db.propertyDateFeature.count(),
-      db.property.count({ where: { coordinateStatus: { not: 'Verified' } } }),
+      db.pmsDomainEventInbox.findMany({ where: { organisationId: orgId }, orderBy: { receivedAt: 'desc' }, take: 25 }),
+      db.propertyDateFeature.count({ where: { property: { organisationId: orgId } } }),
+      db.property.count({ where: { organisationId: orgId, coordinateStatus: { not: 'Verified' } } }),
       db.pricingRecommendation.findMany({
-        where: { shadowModelRate: { not: null } },
+        where: { property: { organisationId: orgId }, shadowModelRate: { not: null } },
         include: { property: { select: { name: true, code: true } } },
         orderBy: [{ stayDate: 'asc' }, { propertyId: 'asc' }],
         take: 60,
       }),
       db.propertyDateFeature.groupBy({
         by: ['dataQualityStatus'],
+        where: { property: { organisationId: orgId } },
         _count: { _all: true },
       }),
-      db.trainingDataset.findMany({ orderBy: { createdAt: 'desc' }, take: 10 }),
-      refreshIntegrationConfigsSnapshot(),
-      db.competitorObservation.count(),
-      db.forecastRun.count(),
+      db.trainingDataset.findMany({ where: { organisationId: orgId }, orderBy: { createdAt: 'desc' }, take: 10 }),
+      refreshIntegrationConfigsSnapshot(orgId),
+      db.competitorObservation.count({ where: { organisationId: orgId } }),
+      db.forecastRun.count({ where: { organisationId: orgId } }),
     ]);
 
     const inboxStatusCounts: Record<string, number> = {};
@@ -101,20 +113,23 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for') || 'local';
-    if (!checkRateLimit(`ml:${ip}`, 20, 60000)) {
+    const rl = await checkRateLimitAsync(`ml:${getClientIp(req)}`, 15, 60000);
+    if (!rl.allowed) {
       return NextResponse.json({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
     }
-    const auth = authorizeRequest(req, 'manage_models');
+    const auth = await authorizeActiveRequest(req, 'manage_models');
     if (!auth.ok) {
       return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
     }
+    const orgId = auth.actor.organisationId;
+
     const body = (await req.json().catch(() => ({}))) as {
       action?: string;
       modelId?: string;
       deploymentStatus?: 'Shadow' | 'Active' | 'RolledBack';
       inboxId?: string;
       horizonDays?: number;
+      activatePassing?: boolean;
     };
 
     switch (body.action) {
@@ -126,7 +141,10 @@ export async function POST(req: NextRequest) {
       case 'train_and_backtest': {
         await syncLocalAttractionsAndBankHolidayEvents();
         const featRes = await buildPropertyDateFeatures({ horizonDays: body.horizonDays ?? 30 });
-        const mlRes = await trainAndBacktestAllModels();
+        const mlRes = await trainAndBacktestAllModels({
+          activatePassing: body.activatePassing ?? false,
+          organisationId: orgId,
+        });
         return NextResponse.json({ success: true, data: { featRes, mlRes } });
       }
       case 'process_inbox': {
@@ -136,6 +154,12 @@ export async function POST(req: NextRequest) {
       case 'replay_inbox_event': {
         if (!body.inboxId) {
           return NextResponse.json({ success: false, error: 'inboxId required' }, { status: 400 });
+        }
+        const existingInbox = await db.pmsDomainEventInbox.findFirst({
+          where: { id: body.inboxId, organisationId: orgId },
+        });
+        if (!existingInbox) {
+          return NextResponse.json({ success: false, error: 'Inbox event not found for your organisation' }, { status: 404 });
         }
         const replayRes = await replayPmsEvent(body.inboxId);
         return NextResponse.json({ success: true, data: replayRes });
@@ -147,17 +171,33 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
+        if (body.deploymentStatus === 'Active') {
+          const promoted = await promoteModelVersion(body.modelId, auth.actor.email, orgId);
+          return NextResponse.json({ success: true, data: promoted });
+        }
+        if (body.deploymentStatus === 'RolledBack') {
+          const rolled = await rollbackModelVersion(body.modelId, auth.actor.email, orgId);
+          return NextResponse.json({ success: true, data: rolled.rolled });
+        }
+        const existing = await db.modelVersion.findFirst({
+          where: { id: body.modelId, organisationId: orgId },
+        });
+        if (!existing) {
+          return NextResponse.json({ success: false, error: 'ModelVersion not found' }, { status: 404 });
+        }
         const updated = await db.modelVersion.update({
-          where: { id: body.modelId },
-          data: { deploymentStatus: body.deploymentStatus },
+          where: { id: existing.id },
+          data: { deploymentStatus: 'Shadow' },
         });
         await db.auditEvent.create({
           data: {
-            actor: 'operator:ml-governance',
-            action: `MODEL_STATUS_${body.deploymentStatus.toUpperCase()}`,
+            organisationId: orgId,
+            actor: auth.actor.email,
+            action: 'MODEL_STATUS_SHADOW',
             scopeType: 'ModelVersion',
             scopeId: updated.id,
-            newValue: `${updated.name} -> ${updated.deploymentStatus}`,
+            previousValue: existing.deploymentStatus,
+            newValue: `${updated.name} -> Shadow`,
           },
         });
         return NextResponse.json({ success: true, data: updated });
@@ -172,4 +212,3 @@ export async function POST(req: NextRequest) {
     );
   }
 }
-

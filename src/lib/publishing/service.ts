@@ -2,24 +2,41 @@ import crypto from 'crypto';
 import { db } from '@/lib/db';
 import { dispatchPmsPricingCommand, isPmsBridgeConfigured } from '@/lib/pms-client';
 
-export async function isGlobalEmergencyPauseActive(): Promise<boolean> {
-  const row = await db.systemConfig.findUnique({ where: { key: 'emergencyPause' } });
-  return row?.value === 'true';
+export async function isGlobalEmergencyPauseActive(organisationId = 'org_iconic_spaces'): Promise<boolean> {
+  const scoped = await db.systemConfig.findUnique({ where: { key: `emergencyPause:${organisationId}` } });
+  if (scoped) return scoped.value === 'true';
+  if (organisationId === 'org_iconic_spaces') {
+    const legacy = await db.systemConfig.findUnique({ where: { key: 'emergencyPause' } });
+    return legacy?.value === 'true';
+  }
+  return false;
 }
 
-export async function setGlobalEmergencyPause(paused: boolean, actor: string) {
-  const prev = await isGlobalEmergencyPauseActive();
+export async function setGlobalEmergencyPause(
+  paused: boolean,
+  actor: string,
+  organisationId = 'org_iconic_spaces'
+) {
+  const prev = await isGlobalEmergencyPauseActive(organisationId);
   await db.systemConfig.upsert({
-    where: { key: 'emergencyPause' },
-    create: { key: 'emergencyPause', value: String(paused) },
+    where: { key: `emergencyPause:${organisationId}` },
+    create: { key: `emergencyPause:${organisationId}`, value: String(paused) },
     update: { value: String(paused) },
   });
+  if (organisationId === 'org_iconic_spaces') {
+    await db.systemConfig.upsert({
+      where: { key: 'emergencyPause' },
+      create: { key: 'emergencyPause', value: String(paused) },
+      update: { value: String(paused) },
+    });
+  }
   await db.auditEvent.create({
     data: {
+      organisationId,
       actor,
       action: paused ? 'EMERGENCY_PAUSE_ENABLED' : 'EMERGENCY_PAUSE_CLEARED',
       scopeType: 'Global',
-      scopeId: 'publishing',
+      scopeId: `publishing:${organisationId}`,
       previousValue: String(prev),
       newValue: String(paused),
     },
@@ -27,12 +44,20 @@ export async function setGlobalEmergencyPause(paused: boolean, actor: string) {
   return paused;
 }
 
-export async function approveRecommendations(ids: string[], actor: string) {
+export async function approveRecommendations(
+  ids: string[],
+  actor: string,
+  organisationId = 'org_iconic_spaces'
+) {
   if (ids.length === 0) return { updated: 0 };
   const recs = await db.pricingRecommendation.findMany({
-    where: { id: { in: ids } },
+    where: { id: { in: ids }, property: { organisationId } },
     include: { property: { include: { policy: true } } },
   });
+
+  if (recs.length === 0) {
+    throw new Error('No matching recommendations found for your organisation.');
+  }
 
   const now = new Date();
   let updated = 0;
@@ -58,6 +83,7 @@ export async function approveRecommendations(ids: string[], actor: string) {
     });
     await db.auditEvent.create({
       data: {
+        organisationId,
         actor,
         action: 'RECOMMENDATION_APPROVED',
         scopeType: 'Recommendation',
@@ -75,13 +101,14 @@ export async function editAndApproveRecommendation(
   id: string,
   newRate: number,
   actor: string,
-  reason?: string
+  reason?: string,
+  organisationId = 'org_iconic_spaces'
 ) {
-  const rec = await db.pricingRecommendation.findUnique({
-    where: { id },
+  const rec = await db.pricingRecommendation.findFirst({
+    where: { id, property: { organisationId } },
     include: { property: { include: { policy: true } } },
   });
-  if (!rec) throw new Error('Recommendation not found');
+  if (!rec) throw new Error('Recommendation not found for your organisation');
 
   const floor = rec.property.policy?.minFloorRate ?? 25;
   const ceiling = rec.property.policy?.maxCeilingRate ?? 5000;
@@ -102,6 +129,7 @@ export async function editAndApproveRecommendation(
 
   await db.auditEvent.create({
     data: {
+      organisationId,
       actor,
       action: 'RECOMMENDATION_EDITED_AND_APPROVED',
       scopeType: 'Recommendation',
@@ -115,9 +143,16 @@ export async function editAndApproveRecommendation(
   return updated;
 }
 
-export async function rejectRecommendation(id: string, actor: string, reason: string) {
-  const rec = await db.pricingRecommendation.findUnique({ where: { id } });
-  if (!rec) throw new Error('Recommendation not found');
+export async function rejectRecommendation(
+  id: string,
+  actor: string,
+  reason: string,
+  organisationId = 'org_iconic_spaces'
+) {
+  const rec = await db.pricingRecommendation.findFirst({
+    where: { id, property: { organisationId } },
+  });
+  if (!rec) throw new Error('Recommendation not found for your organisation');
 
   const updated = await db.pricingRecommendation.update({
     where: { id },
@@ -129,6 +164,7 @@ export async function rejectRecommendation(id: string, actor: string, reason: st
 
   await db.auditEvent.create({
     data: {
+      organisationId,
       actor,
       action: 'RECOMMENDATION_REJECTED',
       scopeType: 'Recommendation',
@@ -144,14 +180,16 @@ export async function rejectRecommendation(id: string, actor: string, reason: st
 
 /**
  * Dispatches Approved / EditedAndApproved recommendations back through Iconic PMS.
- * Keeps Recommended, Approved, Queued, Submitted, Verified, and Failed strictly separate.
+ * Enforces org + property auto-publish authorization, idempotency, read-back verification, and tenant isolation.
  */
 export async function publishRecommendationsViaPms(options: {
   recommendationIds: string[];
   actor: string;
   publishToChannels: boolean;
+  organisationId?: string;
 }) {
-  if (await isGlobalEmergencyPauseActive()) {
+  const organisationId = options.organisationId || 'org_iconic_spaces';
+  if (await isGlobalEmergencyPauseActive(organisationId)) {
     throw new Error('Global emergency publishing pause is active. Clear pause before dispatching.');
   }
 
@@ -159,19 +197,35 @@ export async function publishRecommendationsViaPms(options: {
     where: {
       id: { in: options.recommendationIds },
       lifecycleState: { in: ['Approved', 'EditedAndApproved'] },
+      property: { organisationId },
     },
     include: { property: { include: { policy: true } } },
   });
 
   if (recs.length === 0) {
-    throw new Error('No Approved or EditedAndApproved recommendations selected.');
+    throw new Error('No Approved or EditedAndApproved recommendations found for your organisation.');
   }
 
   if (options.publishToChannels) {
+    const org = await db.organisation.findUnique({
+      where: { id: organisationId },
+      select: { autoPublishEnabled: true },
+    });
+    if (!org?.autoPublishEnabled) {
+      throw new Error(
+        'Organisation-level automatic channel publishing is disabled. Enable organisation authorisation before channel dispatch.'
+      );
+    }
     const blockedProp = recs.find((r) => !r.property.policy?.autoPublishEnabled);
     if (blockedProp) {
       throw new Error(
         `Channel auto-publish is disabled on ${blockedProp.property.name}. Enable property policy permission or push to PMS staging only.`
+      );
+    }
+    const lowQuality = recs.find((r) => r.dataQualityStatus === 'Insufficient' || r.confidenceScore < 0.4);
+    if (lowQuality) {
+      throw new Error(
+        `Recommendation ${lowQuality.id} (${lowQuality.stayDate}) does not meet confidence/data-quality threshold for channel publishing.`
       );
     }
   }
@@ -187,7 +241,39 @@ export async function publishRecommendationsViaPms(options: {
   const results: Array<{ propertyId: string; status: string; count: number; error?: string }> = [];
 
   for (const [propertyId, items] of byProperty.entries()) {
-    const idempotencyKey = `rev_${propertyId}_${crypto.randomUUID().slice(0, 12)}`;
+    const digest = crypto
+      .createHash('sha256')
+      .update(
+        items
+          .map((i) => `${i.id}:${i.stayDate}:${i.approvedRate ?? i.recommendedRate}:${i.minStay}`)
+          .sort()
+          .join('|')
+      )
+      .digest('hex')
+      .slice(0, 12);
+
+    // Check recent duplicate in-flight/verified job to prevent duplicate publishing of same payload
+    const windowStart = new Date(Date.now() - 10 * 60_000);
+    const recentDup = await db.publishingJob.findFirst({
+      where: {
+        propertyId,
+        recommendationId: { in: items.map((i) => i.id) },
+        status: { in: ['Submitted', 'Accepted', 'Verified'] },
+        createdAt: { gte: windowStart },
+        intendedRate: items[0].approvedRate ?? items[0].recommendedRate,
+      },
+    });
+    if (recentDup) {
+      results.push({
+        propertyId,
+        status: 'Deduplicated',
+        count: items.length,
+        error: `Idempotent skip: matching job ${recentDup.id} already ${recentDup.status}.`,
+      });
+      continue;
+    }
+
+    const idempotencyKey = `rev_${propertyId}_${digest}_${Date.now().toString(36)}`;
 
     // Transition to Queued first
     await db.pricingRecommendation.updateMany({
@@ -287,14 +373,15 @@ export async function publishRecommendationsViaPms(options: {
       const rate = item.approvedRate ?? item.recommendedRate;
       const rb = rollbackByDate.get(item.stayDate);
       const mismatch = propOutcome?.mismatches?.find((m) => m.date === item.stayDate);
+      const itemState = mismatch ? 'Failed' : nextState;
 
       await db.pricingRecommendation.update({
         where: { id: item.id },
         data: {
-          lifecycleState: nextState,
-          channelStatus,
+          lifecycleState: itemState,
+          channelStatus: mismatch ? 'VerificationMismatch' : channelStatus,
           lastSubmittedRate: rate,
-          lastVerifiedRate: channelStatus === 'Verified' ? rate : mismatch?.observedRate ?? null,
+          lastVerifiedRate: itemState === 'Verified' ? rate : mismatch?.observedRate ?? null,
           verificationError: mismatch
             ? `Expected £${mismatch.expectedRate}, observed £${mismatch.observedRate ?? 'null'}`
             : propOutcome?.error ?? null,
@@ -311,9 +398,9 @@ export async function publishRecommendationsViaPms(options: {
           intendedRate: rate,
           minStay: item.minStay,
           actor: options.actor,
-          status: nextState,
+          status: itemState,
           pmsStatus: propOutcome?.pmsStatus ?? 'Applied',
-          channelStatus,
+          channelStatus: mismatch ? 'VerificationMismatch' : channelStatus,
           rollbackPayloadJson: rb ? JSON.stringify(rb) : null,
           responseJson: JSON.stringify(propOutcome),
           errorMessage: mismatch
@@ -325,6 +412,7 @@ export async function publishRecommendationsViaPms(options: {
 
     await db.auditEvent.create({
       data: {
+        organisationId,
         actor: options.actor,
         action: 'PMS_PRICING_COMMAND_DISPATCHED',
         scopeType: 'Property',
@@ -341,12 +429,16 @@ export async function publishRecommendationsViaPms(options: {
   return results;
 }
 
-export async function rollbackPublishingJob(jobId: string, actor: string) {
-  const job = await db.publishingJob.findUnique({
-    where: { id: jobId },
+export async function rollbackPublishingJob(
+  jobId: string,
+  actor: string,
+  organisationId = 'org_iconic_spaces'
+) {
+  const job = await db.publishingJob.findFirst({
+    where: { id: jobId, property: { organisationId } },
     include: { property: true },
   });
-  if (!job) throw new Error('Publishing job not found');
+  if (!job) throw new Error('Publishing job not found for your organisation');
   if (!job.rollbackPayloadJson) {
     throw new Error('No previous-rate rollback snapshot recorded for this job.');
   }
@@ -402,6 +494,7 @@ export async function rollbackPublishingJob(jobId: string, actor: string) {
 
   await db.auditEvent.create({
     data: {
+      organisationId,
       actor,
       action: 'RATE_ROLLBACK_EXECUTED',
       scopeType: 'PublishingJob',
@@ -414,4 +507,3 @@ export async function rollbackPublishingJob(jobId: string, actor: string) {
 
   return rollbackJob;
 }
-

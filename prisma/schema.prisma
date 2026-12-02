@@ -125,6 +125,7 @@ model UkBankHoliday {
 
 model PricingRun {
   id                  String   @id @default(cuid())
+  organisationId      String   @default("org_iconic_spaces")
   ruleSetVersion      String
   horizonDays         Int
   status              String   @default("Completed")
@@ -135,6 +136,8 @@ model PricingRun {
   completedAt         DateTime?
 
   recommendations PricingRecommendation[]
+
+  @@index([organisationId, startedAt])
 }
 
 model PricingRecommendation {
@@ -216,17 +219,19 @@ model PublishingJob {
 }
 
 model AuditEvent {
-  id            String   @id @default(cuid())
-  actor         String
-  action        String
-  scopeType     String
-  scopeId       String
-  previousValue String?
-  newValue      String?
-  correlationId String?
-  details       String?
-  createdAt     DateTime @default(now())
+  id             String   @id @default(cuid())
+  organisationId String   @default("org_iconic_spaces")
+  actor          String
+  action         String
+  scopeType      String
+  scopeId        String
+  previousValue  String?
+  newValue       String?
+  correlationId  String?
+  details        String?
+  createdAt      DateTime @default(now())
 
+  @@index([organisationId, createdAt])
   @@index([scopeType, scopeId])
   @@index([createdAt])
 }
@@ -239,6 +244,7 @@ model SystemConfig {
 
 model PmsDomainEventInbox {
   id              String    @id @default(cuid())
+  organisationId  String    @default("org_iconic_spaces")
   eventId         String    @unique
   eventType       String
   propertyIdsJson String    @default("[]")
@@ -250,6 +256,7 @@ model PmsDomainEventInbox {
   receivedAt      DateTime  @default(now())
   processedAt     DateTime?
 
+  @@index([organisationId, status, receivedAt])
   @@index([status, receivedAt])
 }
 
@@ -359,9 +366,10 @@ model PropertyDateFeature {
 }
 
 model ModelVersion {
-  id                  String   @id @default(cuid())
+  id                  String    @id @default(cuid())
+  organisationId      String    @default("org_iconic_spaces")
   name                String
-  modelFamily         String   // RidgeRegression | LogisticRegression | SeasonalNaiveForecast | ConstrainedOptimiser
+  modelFamily         String    // RidgeRegression | LogisticRegression | GradientBoostedTrees | RidgeAutoregressiveForecast | ConstrainedOptimiser
   version             String
   targetMetric        String
   trainWindowStart    String
@@ -376,18 +384,22 @@ model ModelVersion {
   metricsJson         String
   baselineMetricsJson String
   elasticityJson      String?
-  elasticityStatus    String?  // Estimated | InsufficientEvidence_ConservativeFallback
-  deploymentStatus    String   @default("Shadow") // Candidate | Shadow | Active | Archived | RolledBack
+  elasticityStatus    String?   // Estimated | InsufficientEvidence_ConservativeFallback
+  deploymentStatus    String    @default("Candidate") // Candidate | Shadow | Active | Archived | RolledBack
+  promotedBy          String?
+  promotedAt          DateTime?
   notes               String?
-  createdAt           DateTime @default(now())
+  createdAt           DateTime  @default(now())
 
   forecastRuns ForecastRun[]
 
+  @@index([organisationId, targetMetric, deploymentStatus])
   @@index([targetMetric, deploymentStatus])
 }
 
 model EventImpactEstimate {
   id                      String   @id @default(cuid())
+  organisationId          String   @default("org_iconic_spaces")
   scopeKey                String   @unique
   eventType               String
   propertyId              String?
@@ -406,10 +418,13 @@ model EventImpactEstimate {
   computedAt              DateTime @default(now())
 
   property Property? @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([organisationId])
 }
 
 model ForecastRun {
   id                 String   @id @default(cuid())
+  organisationId     String   @default("org_iconic_spaces")
   modelVersionId     String?
   horizonDays        Int
   scope              String
@@ -419,15 +434,18 @@ model ForecastRun {
   generatedAt        DateTime @default(now())
 
   modelVersion ModelVersion? @relation(fields: [modelVersionId], references: [id], onDelete: SetNull)
+
+  @@index([organisationId, generatedAt])
 }
 
 model Organisation {
-  id        String   @id @default(cuid())
-  name      String
-  timezone  String   @default("Europe/London")
-  currency  String   @default("GBP")
-  planTier  String   @default("Enterprise")
-  createdAt DateTime @default(now())
+  id                 String   @id @default(cuid())
+  name               String
+  timezone           String   @default("Europe/London")
+  currency           String   @default("GBP")
+  planTier           String   @default("Enterprise")
+  autoPublishEnabled Boolean  @default(false)
+  createdAt          DateTime @default(now())
 
   users              User[]
   integrationConfigs IntegrationConfig[]
@@ -451,23 +469,27 @@ model User {
 
 model CompetitorObservation {
   id              String   @id @default(cuid())
+  organisationId  String   @default("org_iconic_spaces")
   propertyId      String?
   submarket       String
   competitorName  String
   stayDate        String
   observedRate    Float
   available       Boolean  @default(true)
+  minStay         Int?
   currency        String   @default("GBP")
   source          String
   confidenceScore Float    @default(0.5)
   observedAt      DateTime @default(now())
 
+  @@index([organisationId, submarket, stayDate])
   @@index([submarket, stayDate])
   @@index([propertyId, stayDate])
 }
 
 model TrainingDataset {
   id                 String   @id @default(cuid())
+  organisationId     String   @default("org_iconic_spaces")
   version            String   @unique
   windowStart        String
   windowEnd          String
@@ -476,14 +498,16 @@ model TrainingDataset {
   featureCount       Int
   qualitySummaryJson String
   createdAt          DateTime @default(now())
+
+  @@index([organisationId, createdAt])
 }
 
 model IntegrationConfig {
   id             String    @id @default(cuid())
   organisationId String    @default("org_iconic_spaces")
-  provider       String    @unique
+  provider       String
   category       String
-  status         String    @default("Disconnected") // Active | ProxyFallback | Disconnected | Error
+  status         String    @default("Disconnected") // Active | PendingConfiguration | ProxyFallback | Disconnected | Error
   configJson     String    @default("{}")
   lastTestedAt   DateTime?
   lastSyncAt     DateTime?
@@ -491,6 +515,8 @@ model IntegrationConfig {
   updatedAt      DateTime  @updatedAt
 
   organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+
+  @@unique([organisationId, provider])
 }
 
 model PropertyDailyPerformance {

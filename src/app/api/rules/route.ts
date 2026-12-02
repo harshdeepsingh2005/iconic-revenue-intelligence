@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { db } from '@/lib/db';
-import { authorizeRequest } from '@/lib/auth/session';
+import { authorizeActiveRequest, checkRateLimitAsync, getClientIp } from '@/lib/auth/session';
 import { setGlobalEmergencyPause } from '@/lib/publishing/service';
 
 const PolicyUpdateSchema = z.object({
   type: z.enum(['property_policy', 'emergency_pause']),
-  actor: z.string().min(1).default('operator@iconic-spaces.co.uk'),
+  actor: z.string().min(1).optional(),
   propertyId: z.string().optional(),
   emergencyPause: z.boolean().optional(),
   minFloorRate: z.number().positive().optional(),
@@ -22,6 +22,11 @@ const PolicyUpdateSchema = z.object({
 
 export async function PUT(req: NextRequest) {
   try {
+    const rl = await checkRateLimitAsync(`rules:${getClientIp(req)}`, 45, 60000);
+    if (!rl.allowed) {
+      return NextResponse.json({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
+    }
+
     const body = await req.json().catch(() => null);
     const parsed = PolicyUpdateSchema.safeParse(body);
     if (!parsed.success) {
@@ -33,16 +38,20 @@ export async function PUT(req: NextRequest) {
 
     const input = parsed.data;
     if (input.type === 'emergency_pause') {
-      const auth = authorizeRequest(req, 'emergency_pause');
+      const auth = await authorizeActiveRequest(req, 'emergency_pause');
       if (!auth.ok) {
         return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
       }
-      const actor = auth.actor.authenticated ? auth.actor.email : input.actor;
-      const state = await setGlobalEmergencyPause(Boolean(input.emergencyPause), actor);
+      const actor = auth.actor.authenticated ? auth.actor.email : input.actor || auth.actor.email;
+      const state = await setGlobalEmergencyPause(
+        Boolean(input.emergencyPause),
+        actor,
+        auth.actor.organisationId
+      );
       return NextResponse.json({ success: true, data: { emergencyPause: state } });
     }
 
-    const ruleAuth = authorizeRequest(
+    const ruleAuth = await authorizeActiveRequest(
       req,
       input.autoPublishEnabled !== undefined ? 'toggle_auto_publish' : 'manage_rules'
     );
@@ -54,13 +63,16 @@ export async function PUT(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'propertyId is required' }, { status: 400 });
     }
 
-    const existing = await db.pricingPolicyConfig.findUnique({
-      where: { propertyId: input.propertyId },
+    // Tenant isolation: verify property belongs to caller's organisation
+    const property = await db.property.findFirst({
+      where: { id: input.propertyId, organisationId: ruleAuth.actor.organisationId },
+      include: { policy: true },
     });
-    if (!existing) {
+    if (!property || !property.policy) {
       return NextResponse.json({ success: false, error: 'Property policy not found' }, { status: 404 });
     }
 
+    const existing = property.policy;
     const nextFloor = input.minFloorRate ?? existing.minFloorRate;
     const nextCeiling = input.maxCeilingRate ?? existing.maxCeilingRate;
     if (nextFloor > nextCeiling) {
@@ -85,21 +97,26 @@ export async function PUT(req: NextRequest) {
       },
     });
 
+    const actor = ruleAuth.actor.authenticated
+      ? ruleAuth.actor.email
+      : input.actor || ruleAuth.actor.email;
+
     await db.auditEvent.create({
       data: {
-        actor: input.actor,
+        organisationId: ruleAuth.actor.organisationId,
+        actor,
         action: 'PRICING_POLICY_UPDATED',
         scopeType: 'Property',
         scopeId: input.propertyId,
         previousValue: JSON.stringify({
-          minFloorRate: existing.minFloorRate,
-          maxCeilingRate: existing.maxCeilingRate,
-          autoPublishEnabled: existing.autoPublishEnabled,
+          floor: existing.minFloorRate,
+          ceiling: existing.maxCeilingRate,
+          autoPublish: existing.autoPublishEnabled,
         }),
         newValue: JSON.stringify({
-          minFloorRate: updated.minFloorRate,
-          maxCeilingRate: updated.maxCeilingRate,
-          autoPublishEnabled: updated.autoPublishEnabled,
+          floor: updated.minFloorRate,
+          ceiling: updated.maxCeilingRate,
+          autoPublish: updated.autoPublishEnabled,
         }),
       },
     });
@@ -112,4 +129,3 @@ export async function PUT(req: NextRequest) {
     );
   }
 }
-

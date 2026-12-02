@@ -17,6 +17,12 @@ import {
   predictRandomForest,
   RandomForestArtifact,
 } from './trees';
+import {
+  CONSERVATIVE_ELASTICITY_FALLBACK,
+  ElasticityObservation,
+  estimatePriceElasticity,
+  PriceElasticityResult,
+} from './elasticity';
 
 export const ML_FEATURE_SCHEMA = [
   'baseRate',
@@ -146,6 +152,7 @@ export interface TrainedMlSuite {
   adrModels?: TrainedModelEntry[];
   cancelModels?: TrainedModelEntry[];
   occModels?: TrainedModelEntry[];
+  elasticity?: PriceElasticityResult | null;
   versionTag: string;
 }
 
@@ -183,6 +190,14 @@ export async function loadActiveMlSuite(): Promise<TrainedMlSuite> {
   const legacyPick = <T>(entries: TrainedModelEntry[], family: string): T | null =>
     (entries.find((e) => e.family === family)?.artifact as T | undefined) ?? null;
 
+  let elasticity: PriceElasticityResult | null = null;
+  const withElasticity = models.find((m) => m.elasticityJson);
+  if (withElasticity?.elasticityJson) {
+    try {
+      elasticity = JSON.parse(withElasticity.elasticityJson) as PriceElasticityResult;
+    } catch {}
+  }
+
   return {
     adrModel: legacyPick<RidgeModelArtifact>(adrModels, 'RidgeRegression'),
     cancelModel: legacyPick<LogisticModelArtifact>(cancelModels, 'LogisticRegression'),
@@ -190,6 +205,7 @@ export async function loadActiveMlSuite(): Promise<TrainedMlSuite> {
     adrModels,
     cancelModels,
     occModels,
+    elasticity,
     versionTag:
       adrModels[0]?.version || cancelModels[0]?.version || occModels[0]?.version || 'none',
   };
@@ -322,7 +338,7 @@ export function optimiseRateConstrained(params: {
     [0.05, 0.96]
   );
 
-  const elasticity = -0.85;
+  const elasticity = params.suite.elasticity?.elasticity ?? CONSERVATIVE_ELASTICITY_FALLBACK;
   let bestRate = Math.round(referenceRate / step) * step;
   bestRate = Math.max(low, Math.min(high, bestRate));
   let bestNetRev = -1;
@@ -360,12 +376,20 @@ export function optimiseRateConstrained(params: {
  */
 export async function trainAndBacktestAllModels(options?: { activatePassing?: boolean }) {
   const activatePassing = options?.activatePassing ?? true;
-  const versionStamp = `ml-${new Date().toISOString().slice(0, 10)}`;
-  const [properties, reservations, holidays, attractionLinks] = await Promise.all([
+  const now = new Date();
+  const todayStr = toDateStr(now);
+  const runTag = now.toISOString().slice(11, 19).replace(/:/g, '');
+  const versionStamp = `ml-${todayStr}-${runTag}`;
+  const [properties, reservations, holidays, attractionLinks, histSnapshots, featureCount] = await Promise.all([
     db.property.findMany({ orderBy: { id: 'asc' } }),
     db.reservation.findMany({ orderBy: { checkInDate: 'asc' } }),
     db.ukBankHoliday.findMany(),
     db.propertyLocationRelevance.findMany({ where: { targetType: 'attraction' } }),
+    db.dailyRateSnapshot.findMany({
+      where: { stayDate: { lte: todayStr } },
+      select: { propertyId: true, stayDate: true, rate: true },
+    }),
+    db.propertyDateFeature.count(),
   ]);
 
   const propMap = new Map(properties.map((p) => [p.id, p]));
@@ -378,8 +402,6 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
     );
   }
 
-  const now = new Date();
-  const todayStr = toDateStr(now);
   const pastRes = reservations.filter(
     (r) => toDateStr(r.checkInDate) <= todayStr && r.nights > 0
   );
@@ -388,9 +410,11 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
     throw new Error('Insufficient historical reservations (<40) for chronological ML training.');
   }
 
-  // Clear older duplicate candidate versions so registry tracks one clean suite per training cycle
-  await db.forecastRun.deleteMany({});
-  await db.modelVersion.deleteMany({});
+  // Non-destructive model lineage: archive prior Active versions instead of deleting history
+  await db.modelVersion.updateMany({
+    where: { deploymentStatus: { in: ['Active', 'Shadow'] } },
+    data: { deploymentStatus: 'Archived' },
+  });
 
   // 1. Booking-level chronological rows (for ADR Regression & Cancellation Prediction)
   const bookingRows = pastRes
@@ -710,6 +734,26 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
     testActualOcc.map(() => trainOverallMean)
   );
 
+  // Evidence-based price elasticity over historical offered-rate snapshots + outcomes
+  const elasticityObs: ElasticityObservation[] = [];
+  for (const snap of histSnapshots) {
+    const p = propMap.get(snap.propertyId);
+    if (!p) continue;
+    const dt = new Date(`${snap.stayDate}T12:00:00.000Z`);
+    const dow = dt.getUTCDay();
+    elasticityObs.push({
+      propertyId: snap.propertyId,
+      stayDate: snap.stayDate,
+      offeredRate: snap.rate,
+      baseRate: p.baseRate,
+      bedrooms: p.bedrooms,
+      isWeekend: dow === 5 || dow === 6,
+      month: dt.getUTCMonth() + 1,
+      booked: occSet.has(`${snap.propertyId}::${snap.stayDate}`) ? 1 : 0,
+    });
+  }
+  const elasticityResult = estimatePriceElasticity(elasticityObs);
+
   const forecastModelRecord = await db.modelVersion.create({
     data: {
       name: 'Iconic SARIMAX Autoregressive Horizon Forecaster',
@@ -727,8 +771,10 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
       artifactJson: JSON.stringify(sarimaxModel),
       metricsJson: JSON.stringify(forecastMetrics),
       baselineMetricsJson: JSON.stringify(forecastBaseline),
+      elasticityJson: JSON.stringify(elasticityResult),
+      elasticityStatus: elasticityResult.status,
       deploymentStatus: activatePassing && forecastMetrics.mae <= forecastBaseline.mae ? 'Active' : 'Shadow',
-      notes: 'Seasonal AR(1,7,14) + Exogenous DOW/Holiday/Annual Ridge forecaster evaluated chronologically.',
+      notes: `Seasonal AR(1,7,14)+Exogenous Ridge forecaster. ${elasticityResult.reason}`,
     },
   });
 
@@ -782,14 +828,83 @@ export async function trainAndBacktestAllModels(options?: { activatePassing?: bo
     };
   });
 
+  // Per-property 30-day forecasts using property trailing momentum + GBDT models
+  const propertyForecasts = properties.map((p) => {
+    const ser = propOccSeries.get(p.id) || [];
+    const last28 = ser.slice(-28);
+    const trail28 = last28.length > 0 ? (last28.reduce((a, b) => a + b, 0) / last28.length) * 100 : 45;
+    const last7 = ser.slice(-7);
+    const trail7 = last7.length > 0 ? (last7.reduce((a, b) => a + b, 0) / last7.length) * 100 : trail28;
+    let occSum = 0;
+    let adrSum = 0;
+    for (let h = 0; h < 30; h++) {
+      const dt = new Date(now.getTime() + h * 86400000);
+      const ds = toDateStr(dt);
+      const dow = dt.getUTCDay();
+      const month = dt.getUTCMonth() + 1;
+      const isBH = holidaySet.has(ds);
+      const occX = encodeOccFeatures({
+        baseRate: p.baseRate,
+        bedrooms: p.bedrooms,
+        dow,
+        month,
+        isBankHoliday: isBH,
+        causal7dOccPct: trail7,
+        causal28dOccPct: trail28,
+        attractionScore: attractionScoreMap.get(p.id) ?? 0.35,
+      });
+      occSum += predictGradientBoosted(gbdtOcc, occX);
+      const adrX = encodeStayFeatures({
+        baseRate: p.baseRate,
+        bedrooms: p.bedrooms,
+        leadTimeDays: h,
+        dow,
+        month,
+        isBankHoliday: isBH,
+        source: 'booking',
+        attractionScore: attractionScoreMap.get(p.id) ?? 0.35,
+      });
+      adrSum += Math.max(45, predictGradientBoosted(gbdtAdr, adrX));
+    }
+    const predOccPct = Number(((occSum / 30) * 100).toFixed(1));
+    const predAdr = Math.round(adrSum / 30);
+    const predNights = Math.round((predOccPct / 100) * 30);
+    return {
+      propertyId: p.id,
+      name: p.name,
+      city: p.city || 'Cardiff',
+      bedrooms: p.bedrooms,
+      predictedOcc30Pct: predOccPct,
+      predictedAdr30: predAdr,
+      expectedNights30: predNights,
+      expectedRevenue30: predNights * predAdr,
+    };
+  });
+
+  await db.trainingDataset.create({
+    data: {
+      version: versionStamp,
+      windowStart: minHistDateStr,
+      windowEnd: todayStr,
+      bookingRowCount: bookingRows.length,
+      dailyGridRowCount: dailyGrid.length,
+      featureCount,
+      qualitySummaryJson: JSON.stringify({
+        elasticityStatus: elasticityResult.status,
+        elasticitySampleCount: elasticityResult.sampleCount,
+        missingCompetitorFeed: !process.env.MARKET_DATA_API_KEY,
+      }),
+    },
+  });
+
   await db.forecastRun.create({
     data: {
       modelVersionId: forecastModelRecord.id,
       horizonDays: 60,
       scope: `Portfolio (${properties.length} properties)`,
       outputsJson: JSON.stringify(horizonForecasts),
-      metricsSummaryJson: JSON.stringify(forecastMetrics),
-      dataCoverageNotes: `${dailyPortfolioSeries.length} historical days evaluated with SARIMAX AR(1,7,14)+seasonal covariates.`,
+      metricsSummaryJson: JSON.stringify({ ...forecastMetrics, propertyForecasts, elasticity: elasticityResult }),
+      dataCoverageNotes: `${dailyPortfolioSeries.length} historical days evaluated with SARIMAX + ${properties.length} property-level GBDT forecasts.`,
     },
   });
 

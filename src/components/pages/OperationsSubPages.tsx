@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { PropertyFull } from './PropertiesView';
 import { StatusBadge } from '../StatusBadge';
-import { PmsInboxCard, useMlWorkspaceData } from './MlLiveDemandPanels';
+import { OperatorAuthGovernanceCard, PmsInboxCard, useMlWorkspaceData } from './MlLiveDemandPanels';
 
 const RULE_PRECEDENCE = [
   { rank: 1, title: 'Excluded Dates', desc: 'Owner/maintenance blocked or policy-excluded nights never price dynamically.' },
@@ -663,10 +663,12 @@ export function WorkspaceSettingsView({
       )}
 
       {tab === 'rbac' && (
-        <div
-          className="rounded-xl border p-5 space-y-3"
-          style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
-        >
+        <div className="space-y-4">
+          <OperatorAuthGovernanceCard />
+          <div
+            className="rounded-xl border p-5 space-y-3"
+            style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+          >
           <div className="flex items-center gap-2">
             <Lock className="w-4 h-4" style={{ color: 'var(--warning)' }} />
             <h3 className="text-sm font-bold">Pre-Production Release Gates &amp; Operator Access</h3>
@@ -699,6 +701,7 @@ export function WorkspaceSettingsView({
                 ))}
               </tbody>
             </table>
+          </div>
           </div>
         </div>
       )}

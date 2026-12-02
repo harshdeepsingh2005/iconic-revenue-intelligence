@@ -35,6 +35,8 @@ export interface MlWorkspacePayload {
     sampleCount: number;
     metricsJson: string;
     baselineMetricsJson: string;
+    elasticityJson?: string | null;
+    elasticityStatus?: string | null;
     deploymentStatus: string;
     notes: string | null;
     createdAt: string;
@@ -44,6 +46,7 @@ export interface MlWorkspacePayload {
     horizonDays: number;
     scope: string;
     outputsJson: string;
+    metricsSummaryJson?: string | null;
     dataCoverageNotes: string | null;
     generatedAt: string;
   } | null;
@@ -70,6 +73,8 @@ export interface MlWorkspacePayload {
     category: string;
     city: string;
     capacity: number | null;
+    latitude?: number | null;
+    longitude?: number | null;
     seasonalRelevance: string;
     isProxySignal: boolean;
     sourceConfidence: number;
@@ -100,6 +105,18 @@ export interface MlWorkspacePayload {
   featureCount: number;
   missingCoordCount: number;
   featureQualityCounts?: Record<string, number>;
+  trainingDatasets?: Array<{
+    id: string;
+    version: string;
+    windowStart: string;
+    windowEnd: string;
+    bookingRowCount: number;
+    dailyGridRowCount: number;
+    featureCount: number;
+    createdAt: string;
+  }>;
+  competitorObsCount?: number;
+  forecastCount?: number;
   shadowSamples?: Array<{
     id: string;
     stayDate: string;
@@ -594,6 +611,191 @@ export function MlShadowLabView() {
             </tbody>
           </table>
         </div>
+      </div>
+    </div>
+  );
+}
+
+export function PriceElasticityAndPropertyForecastSection() {
+  const { data } = useMlWorkspaceData();
+  if (!data?.latestForecast?.metricsSummaryJson) return null;
+
+  let summary: {
+    elasticity?: {
+      status: string;
+      elasticity: number;
+      fallbackUsed: boolean;
+      sampleCount: number;
+      reason: string;
+    };
+    propertyForecasts?: Array<{
+      propertyId: string;
+      name: string;
+      city: string;
+      bedrooms: number;
+      predictedOcc30Pct: number;
+      predictedAdr30: number;
+      expectedNights30: number;
+      expectedRevenue30: number;
+    }>;
+  } = {};
+  try {
+    summary = JSON.parse(data.latestForecast.metricsSummaryJson);
+  } catch {}
+
+  const el = summary.elasticity;
+  const propForecasts = summary.propertyForecasts || [];
+
+  return (
+    <div className="space-y-4">
+      {el && (
+        <div
+          className="p-4 rounded-xl border flex flex-wrap items-start justify-between gap-3 text-xs"
+          style={{
+            backgroundColor: el.fallbackUsed ? 'var(--warning-bg)' : 'var(--surface-container-lowest)',
+            borderColor: el.fallbackUsed ? 'var(--warning)' : 'var(--card-border)',
+          }}
+        >
+          <div className="space-y-1">
+            <div className="font-bold flex items-center gap-2" style={{ color: el.fallbackUsed ? 'var(--warning)' : 'var(--primary)' }}>
+              <span>Price Elasticity Estimator ({el.sampleCount.toLocaleString()} paired offered-rate observations)</span>
+              <StatusBadge state={el.fallbackUsed ? 'Weak' : 'Verified'} />
+            </div>
+            <p style={{ color: el.fallbackUsed ? 'var(--warning)' : 'var(--on-surface-variant)' }}>
+              {el.reason}
+            </p>
+          </div>
+          <div className="text-right tnum">
+            <div className="text-[10px] uppercase font-bold" style={{ color: 'var(--outline)' }}>Active Elasticity</div>
+            <div className="text-xl font-bold" style={{ color: 'var(--primary)' }}>{el.elasticity}</div>
+          </div>
+        </div>
+      )}
+
+      {propForecasts.length > 0 && (
+        <div
+          className="rounded-xl border overflow-hidden"
+          style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+        >
+          <div className="p-4 border-b flex flex-wrap items-center justify-between gap-2" style={{ borderColor: 'var(--card-border)' }}>
+            <div>
+              <h4 className="text-sm font-bold">Property-Level 30-Day ML Forecasts ({propForecasts.length} Properties)</h4>
+              <p className="text-xs" style={{ color: 'var(--on-surface-variant)' }}>
+                Generated from each property&apos;s causal 7d/28d momentum, verified GPS proximity, and active GBDT occupancy/ADR models.
+              </p>
+            </div>
+          </div>
+          <div className="overflow-x-auto max-h-[340px]">
+            <table className="w-full text-xs">
+              <thead style={{ backgroundColor: 'var(--surface-container-low)', color: 'var(--outline)' }}>
+                <tr className="text-left border-b" style={{ borderColor: 'var(--card-border)' }}>
+                  <th className="p-3">Property</th>
+                  <th className="p-3">City / Tier</th>
+                  <th className="p-3 text-right">Pred. 30d Occ</th>
+                  <th className="p-3 text-right">Est. Room Nights</th>
+                  <th className="p-3 text-right">Pred. ADR</th>
+                  <th className="p-3 text-right">Proj. 30d Revenue</th>
+                </tr>
+              </thead>
+              <tbody>
+                {propForecasts.map((pf) => (
+                  <tr key={pf.propertyId} className="border-b" style={{ borderColor: 'var(--surface-container)' }}>
+                    <td className="p-3 font-semibold">{pf.name}</td>
+                    <td className="p-3" style={{ color: 'var(--on-surface-variant)' }}>{pf.city} · {pf.bedrooms} Bed</td>
+                    <td className="p-3 text-right tnum font-semibold">{pf.predictedOcc30Pct}%</td>
+                    <td className="p-3 text-right tnum">{pf.expectedNights30}/30n</td>
+                    <td className="p-3 text-right tnum">£{pf.predictedAdr30}</td>
+                    <td className="p-3 text-right tnum font-bold">£{pf.expectedRevenue30.toLocaleString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function OperatorAuthGovernanceCard({
+  onRoleChanged,
+}: {
+  onRoleChanged?: () => void;
+}) {
+  const [actor, setActor] = useState<{ name: string; email: string; role: string; authenticated: boolean } | null>(null);
+  const [users, setUsers] = useState<Array<{ id: string; email: string; name: string; role: string }>>([]);
+  const [busy, setBusy] = useState(false);
+
+  const loadAuth = useCallback(async () => {
+    const res = await fetch('/api/auth', { cache: 'no-store' });
+    const json = (await res.json()) as {
+      success?: boolean;
+      data?: { actor: typeof actor; users: typeof users };
+    };
+    if (json.success && json.data) {
+      setActor(json.data.actor);
+      setUsers(json.data.users);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAuth();
+  }, [loadAuth]);
+
+  const switchRole = async (role: string) => {
+    setBusy(true);
+    try {
+      await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'switch_role', role }),
+      });
+      await loadAuth();
+      onRoleChanged?.();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="rounded-xl border p-4 space-y-3"
+      style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h4 className="text-sm font-bold">Operator Session &amp; Role-Based Access Control (RBAC)</h4>
+          <p className="text-xs" style={{ color: 'var(--on-surface-variant)' }}>
+            Active session: <strong>{actor?.name || 'Loading...'}</strong> ({actor?.role || '—'}){' '}
+            {actor?.authenticated ? '· Signed HMAC Cookie' : '· Default Operator Scope'}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(['Admin', 'RevenueManager', 'Operator', 'Viewer'] as const).map((r) => (
+            <button
+              key={r}
+              disabled={busy}
+              onClick={() => void switchRole(r)}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border"
+              style={{
+                backgroundColor: actor?.role === r ? 'var(--secondary-container)' : 'var(--surface-container-low)',
+                borderColor: actor?.role === r ? 'var(--secondary-container)' : 'var(--card-border)',
+                color: actor?.role === r ? 'var(--on-secondary)' : 'var(--on-surface-variant)',
+              }}
+            >
+              {r}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-[11px]">
+        {users.map((u) => (
+          <div key={u.id} className="p-2.5 rounded-lg border" style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}>
+            <div className="font-bold">{u.role}</div>
+            <div className="truncate" style={{ color: 'var(--on-surface-variant)' }}>{u.email}</div>
+          </div>
+        ))}
       </div>
     </div>
   );

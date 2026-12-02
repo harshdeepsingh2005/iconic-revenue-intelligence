@@ -20,12 +20,20 @@ updated: 2026-12-02
 8. **Publishing and Integration Monitor** — Queued updates, attempts, verified updates, failures, channel connectivity, last successful sync, errors, retry actions.
 9. **Audit and Change History** — User actions, pricing runs, approvals, rule changes, publishing actions, integration outcomes.
 
-## Implemented Stitch-Aligned App Views (`13` Navigation Views — `2026-12-02`)
+## Implemented 8-Workspace Architecture (`2026-12-03`)
 
-Aligned against Stitch project `projects/6473708413449199590` while preserving Obsidian Meridian Dark & Revenue Intelligence Enterprise Light tokens and non-fabricated data:
-- **Main**: `Overview`, `Properties` (submarket/bedroom filters, batch re-price, verified GPS coords), `Pricing Calendar` (28d yield tuning + shadow inspector), `Dynamic Pricing` (rule + shadow rate queue, factor waterfall)
-- **Analytics & ML**: `Market Intelligence` (submarkets, ADR frontier, DOW, holidays, POI spatial links, event impact), `Competitor Analysis` (peer comp-set spread + submarket pills), `Revenue Forecasting` (7/14/30/60d probabilistic horizons + scenario stress-tester + lead-time risk), `Performance Reports` (channel mix, monthly trend, full 23-asset ledger + CSV export), **`ML Models & Shadow Lab`** (new dedicated model registry, Property×Date feature store audit & shadow divergence table)
-- **Configuration**: `Pricing Rules` (priority stack, rule simulator, per-property bounds & auto-publish switches), `Integrations` (category tabs, connector status cards, Beds24 mapping audit, `PmsDomainEventInbox`), `Publishing & Audit` (publishing jobs, rollback, audit trail), **`Workspace Settings`** (new dedicated settings tabs: General, Safety/Emergency Pause/ML Governance, RBAC & Release Gates)
+Reorganised from the 13-view layout into 8 integrated workspaces while preserving Obsidian Meridian Dark & Revenue Intelligence Enterprise Light tokens and non-fabricated data:
+- **Intelligence & Pricing**:
+  1. `01 · Executive Intelligence` (`overview`): Portfolio revenue, occupancy, ADR, RevPAR, booking pace, lead-time, alerts, pricing queue, asset matrix, and 14-day yield strip.
+  2. `02 · Pricing Command` (`pricing-command`): Unified nightly pricing calendar + recommendations queue, factor waterfall, manual rate override, bulk approval, and rate-change safeguards.
+  3. `03 · Market & Demand` (`market-demand`): Live Demand Radar, interactive `GeoDemandMap` (23 verified GPS units + landmarks), bank holidays, empirical event impact, and pluggable Competitor Monitoring.
+  4. `04 · Predictive ML` (`predictive-ml`): 7/14/30/60d probabilistic forecasts, Price Elasticity estimation (`InsufficientEvidence_ConservativeFallback = -0.65` unless statistically identifiable), per-property 30-day GBDT forecasts, and backtesting metrics.
+- **Strategy & Assets**:
+  5. `05 · Strategy & Sim` (`strategy-sim`): 7-scenario Revenue Strategy & Scenario Simulator (clearly labelled as projections, not realised revenue).
+  6. `06 · Portfolio & Assets` (`portfolio-props`): Property-level performance matrix, channel mix, unit-type ADR benchmarks, and CSV ledger export.
+- **Operations & Governance**:
+  7. `07 · Automation & Dist.` (`automation-dist`): Pricing Rules, PMS & OTA Integration Hub (`IntegrationConfig`, `PmsDomainEventInbox`), and Publishing & Audit monitor.
+  8. `08 · Governance & Control` (`governance-control`): Non-destructive Model Registry & Shadow Lab (`Archived` lineage preserved), System, RBAC & Release Gates (`OperatorAuthGovernanceCard`), and Publishing Audit Trail.
 
 ## Shared Design & Typography Rules (`#confirmed`)
 

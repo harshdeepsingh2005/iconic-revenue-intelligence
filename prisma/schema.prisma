@@ -375,7 +375,9 @@ model ModelVersion {
   artifactJson        String
   metricsJson         String
   baselineMetricsJson String
-  deploymentStatus    String   @default("Shadow") // Candidate | Shadow | Active | RolledBack
+  elasticityJson      String?
+  elasticityStatus    String?  // Estimated | InsufficientEvidence_ConservativeFallback
+  deploymentStatus    String   @default("Shadow") // Candidate | Shadow | Active | Archived | RolledBack
   notes               String?
   createdAt           DateTime @default(now())
 
@@ -417,5 +419,91 @@ model ForecastRun {
   generatedAt        DateTime @default(now())
 
   modelVersion ModelVersion? @relation(fields: [modelVersionId], references: [id], onDelete: SetNull)
+}
+
+model Organisation {
+  id        String   @id @default(cuid())
+  name      String
+  timezone  String   @default("Europe/London")
+  currency  String   @default("GBP")
+  planTier  String   @default("Enterprise")
+  createdAt DateTime @default(now())
+
+  users              User[]
+  integrationConfigs IntegrationConfig[]
+}
+
+model User {
+  id             String    @id @default(cuid())
+  organisationId String    @default("org_iconic_spaces")
+  email          String    @unique
+  name           String
+  role           String    @default("Operator") // Admin | RevenueManager | Operator | Viewer
+  passwordHash   String
+  isActive       Boolean   @default(true)
+  lastActiveAt   DateTime?
+  createdAt      DateTime  @default(now())
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+
+  @@index([organisationId, role])
+}
+
+model CompetitorObservation {
+  id              String   @id @default(cuid())
+  propertyId      String?
+  submarket       String
+  competitorName  String
+  stayDate        String
+  observedRate    Float
+  available       Boolean  @default(true)
+  currency        String   @default("GBP")
+  source          String
+  confidenceScore Float    @default(0.5)
+  observedAt      DateTime @default(now())
+
+  @@index([submarket, stayDate])
+  @@index([propertyId, stayDate])
+}
+
+model TrainingDataset {
+  id                 String   @id @default(cuid())
+  version            String   @unique
+  windowStart        String
+  windowEnd          String
+  bookingRowCount    Int
+  dailyGridRowCount  Int
+  featureCount       Int
+  qualitySummaryJson String
+  createdAt          DateTime @default(now())
+}
+
+model IntegrationConfig {
+  id             String    @id @default(cuid())
+  organisationId String    @default("org_iconic_spaces")
+  provider       String    @unique
+  category       String
+  status         String    @default("Disconnected") // Active | ProxyFallback | Disconnected | Error
+  configJson     String    @default("{}")
+  lastTestedAt   DateTime?
+  lastSyncAt     DateTime?
+  lastError      String?
+  updatedAt      DateTime  @updatedAt
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+}
+
+model PropertyDailyPerformance {
+  id          String   @id @default(cuid())
+  propertyId  String
+  stayDate    String
+  occupied    Boolean  @default(false)
+  realizedAdr Float?
+  revenue     Float    @default(0)
+  channel     String?
+  updatedAt   DateTime @updatedAt
+
+  @@unique([propertyId, stayDate])
+  @@index([stayDate])
 }
 

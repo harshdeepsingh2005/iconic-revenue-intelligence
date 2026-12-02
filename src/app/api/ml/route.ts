@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { authorizeRequest, checkRateLimit } from '@/lib/auth/session';
 import { getExternalSignalReadiness, syncLocalAttractionsAndBankHolidayEvents } from '@/lib/demand/live-demand';
 import { buildPropertyDateFeatures } from '@/lib/demand/features';
 import { trainAndBacktestAllModels } from '@/lib/ml/pipeline';
 import { processPendingPmsEvents, replayPmsEvent } from '@/lib/events/pms-inbox';
+import { refreshIntegrationConfigsSnapshot } from '@/lib/providers/adapters';
 
 export async function GET() {
   try {
@@ -19,16 +21,20 @@ export async function GET() {
       missingCoordCount,
       shadowSamples,
       featureQualityGroups,
+      trainingDatasets,
+      integrationConfigs,
+      competitorObsCount,
+      forecastCount,
     ] = await Promise.all([
-      db.modelVersion.findMany({ orderBy: { createdAt: 'desc' }, take: 20 }),
+      db.modelVersion.findMany({ orderBy: { createdAt: 'desc' }, take: 30 }),
       db.forecastRun.findFirst({ orderBy: { generatedAt: 'desc' } }),
       db.eventImpactEstimate.findMany({ orderBy: { computedAt: 'desc' } }),
       db.localAttraction.findMany({ orderBy: { capacity: 'desc' } }),
       db.localEvent.findMany({ orderBy: { startAt: 'asc' }, take: 40 }),
       db.propertyLocationRelevance.findMany({
         include: {
-          property: { select: { name: true, city: true, coordinateStatus: true } },
-          attraction: { select: { name: true, category: true, isProxySignal: true } },
+          property: { select: { name: true, city: true, coordinateStatus: true, latitude: true, longitude: true } },
+          attraction: { select: { name: true, category: true, isProxySignal: true, latitude: true, longitude: true } },
           event: { select: { name: true, category: true, source: true } },
         },
         orderBy: { relevanceScore: 'desc' },
@@ -47,6 +53,10 @@ export async function GET() {
         by: ['dataQualityStatus'],
         _count: { _all: true },
       }),
+      db.trainingDataset.findMany({ orderBy: { createdAt: 'desc' }, take: 10 }),
+      refreshIntegrationConfigsSnapshot(),
+      db.competitorObservation.count(),
+      db.forecastRun.count(),
     ]);
 
     const inboxStatusCounts: Record<string, number> = {};
@@ -75,6 +85,10 @@ export async function GET() {
         missingCoordCount,
         shadowSamples,
         featureQualityCounts,
+        trainingDatasets,
+        integrationConfigs,
+        competitorObsCount,
+        forecastCount,
       },
     });
   } catch (err: unknown) {
@@ -87,6 +101,14 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
+    const ip = req.headers.get('x-forwarded-for') || 'local';
+    if (!checkRateLimit(`ml:${ip}`, 20, 60000)) {
+      return NextResponse.json({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
+    }
+    const auth = authorizeRequest(req, 'manage_models');
+    if (!auth.ok) {
+      return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
+    }
     const body = (await req.json().catch(() => ({}))) as {
       action?: string;
       modelId?: string;

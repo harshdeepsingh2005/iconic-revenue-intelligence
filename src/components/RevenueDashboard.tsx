@@ -59,21 +59,17 @@ import {
   WorkspaceSettingsView,
 } from './pages/OperationsSubPages';
 import { MlShadowLabView } from './pages/MlLiveDemandPanels';
+import { StrategySimulationView } from './pages/StrategySimulationView';
 
 type NavId =
   | 'overview'
-  | 'properties'
-  | 'pricing-calendar'
-  | 'dynamic-pricing'
-  | 'market-intelligence'
-  | 'competitor-analysis'
-  | 'revenue-forecasting'
-  | 'performance-reports'
-  | 'ml-lab'
-  | 'pricing-rules'
-  | 'integrations'
-  | 'audit'
-  | 'settings';
+  | 'pricing-command'
+  | 'market-demand'
+  | 'predictive-ml'
+  | 'strategy-sim'
+  | 'portfolio-props'
+  | 'automation-dist'
+  | 'governance-control';
 
 type ThemeMode = 'light' | 'dark';
 
@@ -216,31 +212,26 @@ const NAV_GROUPS: Array<{
   items: Array<{ id: NavId; label: string; icon: typeof LayoutDashboard }>;
 }> = [
   {
-    heading: 'Main',
+    heading: 'Intelligence & Pricing',
     items: [
-      { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-      { id: 'properties', label: 'Properties', icon: Building2 },
-      { id: 'pricing-calendar', label: 'Pricing Calendar', icon: CalendarDays },
-      { id: 'dynamic-pricing', label: 'Dynamic Pricing', icon: TrendingUp },
+      { id: 'overview', label: '01 · Executive Intelligence', icon: LayoutDashboard },
+      { id: 'pricing-command', label: '02 · Pricing Command', icon: CalendarDays },
+      { id: 'market-demand', label: '03 · Market & Demand', icon: LineChart },
+      { id: 'predictive-ml', label: '04 · Predictive ML', icon: Sparkles },
     ],
   },
   {
-    heading: 'Analytics & ML',
+    heading: 'Strategy & Assets',
     items: [
-      { id: 'market-intelligence', label: 'Market Intelligence', icon: LineChart },
-      { id: 'competitor-analysis', label: 'Competitor Analysis', icon: FileBarChart2 },
-      { id: 'revenue-forecasting', label: 'Revenue Forecasting', icon: Sparkles },
-      { id: 'performance-reports', label: 'Performance Reports', icon: FileBarChart2 },
-      { id: 'ml-lab', label: 'ML & Shadow Lab', icon: Cpu },
+      { id: 'strategy-sim', label: '05 · Strategy & Sim', icon: TrendingUp },
+      { id: 'portfolio-props', label: '06 · Portfolio & Assets', icon: Building2 },
     ],
   },
   {
-    heading: 'Configuration',
+    heading: 'Operations & Governance',
     items: [
-      { id: 'pricing-rules', label: 'Pricing Rules', icon: SlidersHorizontal },
-      { id: 'integrations', label: 'Integrations', icon: Network },
-      { id: 'audit', label: 'Publishing & Audit', icon: ShieldCheck },
-      { id: 'settings', label: 'Settings', icon: Settings },
+      { id: 'automation-dist', label: '07 · Automation & Dist.', icon: Network },
+      { id: 'governance-control', label: '08 · Governance & Control', icon: ShieldCheck },
     ],
   },
 ];
@@ -248,6 +239,11 @@ const NAV_GROUPS: Array<{
 export function RevenueDashboard() {
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [activeNav, setActiveNav] = useState<NavId>('overview');
+  const [cmdTab, setCmdTab] = useState<'calendar' | 'queue'>('queue');
+  const [marketTab, setMarketTab] = useState<'demand' | 'competitors'>('demand');
+  const [mlTab, setMlTab] = useState<'forecasts' | 'models' | 'reports'>('forecasts');
+  const [autoTab, setAutoTab] = useState<'rules' | 'integrations' | 'publishing'>('rules');
+  const [govTab, setGovTab] = useState<'registry' | 'settings' | 'audit'>('registry');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [recommendations, setRecommendations] = useState<RecommendationRow[]>([]);
@@ -735,7 +731,10 @@ export function RevenueDashboard() {
 
             <button
               aria-label="Pending review notifications"
-              onClick={() => setActiveNav('dynamic-pricing')}
+              onClick={() => {
+                setCmdTab('queue');
+                setActiveNav('pricing-command');
+              }}
               className="relative p-1.5 rounded-lg border"
               style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
               title={`${pendingAttentionCount} recommendations awaiting review/attention`}
@@ -1062,7 +1061,8 @@ export function RevenueDashboard() {
                 onInspect={(rec) => {
                   const full = recommendations.find((r) => r.id === rec.id);
                   if (full) setInspectedRec(full);
-                  setActiveNav('dynamic-pricing');
+                  setCmdTab('queue');
+                  setActiveNav('pricing-command');
                 }}
                 busy={Boolean(busyMessage)}
               />
@@ -1073,11 +1073,13 @@ export function RevenueDashboard() {
                 recommendations={recommendations}
                 onSelectPropertyForCalendar={(pid) => {
                   setSelectedPropertyId(pid);
-                  setActiveNav('pricing-calendar');
+                  setCmdTab('calendar');
+                  setActiveNav('pricing-command');
                 }}
                 onOpenDynamicPricing={(pid) => {
                   setSelectedPropertyId(pid);
-                  setActiveNav('dynamic-pricing');
+                  setCmdTab('queue');
+                  setActiveNav('pricing-command');
                 }}
               />
 
@@ -1094,18 +1096,22 @@ export function RevenueDashboard() {
                 occupancyNext30Pct={a.next30DaysOccupancyPct}
                 cancellationRatePct={a.cancellationRatePct}
                 pendingCount={overview?.stateCounts['NeedsReview'] ?? 0}
-                onOpenCalendarTab={() => setActiveNav('pricing-calendar')}
+                onOpenCalendarTab={() => {
+                  setCmdTab('calendar');
+                  setActiveNav('pricing-command');
+                }}
                 onInspectRec={(rec) => {
                   const full = recommendations.find((r) => r.id === rec.id);
                   if (full) setInspectedRec(full);
-                  setActiveNav('dynamic-pricing');
+                  setCmdTab('queue');
+                  setActiveNav('pricing-command');
                 }}
               />
             </div>
           )}
 
-          {/* ===================== PROPERTIES VIEW ===================== */}
-          {activeNav === 'properties' && a && overview && (
+          {/* ===================== 06 PORTFOLIO & PROPERTY INTELLIGENCE ===================== */}
+          {activeNav === 'portfolio-props' && a && overview && (
             <PropertiesView
               properties={overview.properties}
               matrixRows={a.byProperty}
@@ -1144,47 +1150,75 @@ export function RevenueDashboard() {
               }}
               onOpenCalendar={(pid) => {
                 setSelectedPropertyId(pid);
-                setActiveNav('pricing-calendar');
+                setCmdTab('calendar');
+                setActiveNav('pricing-command');
               }}
               onOpenDynamicPricing={(pid) => {
                 setSelectedPropertyId(pid);
-                setActiveNav('dynamic-pricing');
+                setCmdTab('queue');
+                setActiveNav('pricing-command');
               }}
-              onOpenRules={() => setActiveNav('pricing-rules')}
+              onOpenRules={() => {
+                setAutoTab('rules');
+                setActiveNav('automation-dist');
+              }}
               busy={Boolean(busyMessage)}
             />
           )}
 
-          {/* ===================== FULL 30-DAY PRICING CALENDAR VIEW ===================== */}
-          {activeNav === 'pricing-calendar' && overview && (
-            <PricingCalendarView
-              properties={overview.properties}
-              selectedPropertyId={calendarProperty?.id || overview.properties[0]?.id || ''}
-              onSelectProperty={(pid) => setSelectedPropertyId(pid)}
-              recommendations={recommendations}
-              holidays={overview.holidays}
-              onApproveIds={(ids) =>
-                void handleAction({ action: 'approve', ids }, `Approved ${ids.length} recommendations.`)
-              }
-              onEditApprove={(id, rate, reason) =>
-                void handleAction({ action: 'edit_approve', id, rate, reason }, `Edited & approved £${rate}.`)
-              }
-              onReject={(id, reason) =>
-                void handleAction({ action: 'reject', id, reason }, 'Rejected recommendation.')
-              }
-              onPushApproved={(ids) =>
-                void handleAction(
-                  { action: 'publish', ids, publishToChannels: false },
-                  `Dispatched ${ids.length} approved rates to Iconic PMS.`
-                )
-              }
-              busy={Boolean(busyMessage)}
-            />
-          )}
-
-          {/* ===================== DYNAMIC PRICING QUEUE + WATERFALL ===================== */}
-          {activeNav === 'dynamic-pricing' && (
+          {/* ===================== 02 PRICING COMMAND CENTRE (CALENDAR + QUEUE) ===================== */}
+          {activeNav === 'pricing-command' && (
             <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ['queue', 'Nightly Queue & Factor Breakdown'],
+                    ['calendar', 'Interactive 28-Day Yield Calendar'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    onClick={() => setCmdTab(id)}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                    style={{
+                      backgroundColor: cmdTab === id ? 'var(--secondary-container)' : 'var(--surface-container-lowest)',
+                      borderColor: cmdTab === id ? 'var(--secondary-container)' : 'var(--card-border)',
+                      color: cmdTab === id ? 'var(--on-secondary)' : 'var(--on-surface-variant)',
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {cmdTab === 'calendar' && overview && (
+                <PricingCalendarView
+                  properties={overview.properties}
+                  selectedPropertyId={calendarProperty?.id || overview.properties[0]?.id || ''}
+                  onSelectProperty={(pid) => setSelectedPropertyId(pid)}
+                  recommendations={recommendations}
+                  holidays={overview.holidays}
+                  onApproveIds={(ids) =>
+                    void handleAction({ action: 'approve', ids }, `Approved ${ids.length} recommendations.`)
+                  }
+                  onEditApprove={(id, rate, reason) =>
+                    void handleAction({ action: 'edit_approve', id, rate, reason }, `Edited & approved £${rate}.`)
+                  }
+                  onReject={(id, reason) =>
+                    void handleAction({ action: 'reject', id, reason }, 'Rejected recommendation.')
+                  }
+                  onPushApproved={(ids) =>
+                    void handleAction(
+                      { action: 'publish', ids, publishToChannels: false },
+                      `Dispatched ${ids.length} approved rates to Iconic PMS.`
+                    )
+                  }
+                  busy={Boolean(busyMessage)}
+                />
+              )}
+
+              {cmdTab === 'queue' && (
+                <div className="space-y-4">
               <div
                 className="p-3 rounded-xl border flex flex-wrap items-center justify-between gap-3"
                 style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
@@ -1482,80 +1516,202 @@ export function RevenueDashboard() {
                 </div>
               </div>
             </div>
+              )}
+            </div>
           )}
 
-          {/* ===================== ML MODELS & SHADOW LAB (NEW) ===================== */}
-          {activeNav === 'ml-lab' && (
-            <MlShadowLabView />
+          {/* ===================== 03 MARKET & DEMAND INTELLIGENCE ===================== */}
+          {activeNav === 'market-demand' && a && overview && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ['demand', 'Live Demand Radar & Geo Map'],
+                    ['competitors', 'Competitor Monitoring & Peer Benchmarks'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    onClick={() => setMarketTab(id)}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                    style={{
+                      backgroundColor: marketTab === id ? 'var(--secondary-container)' : 'var(--surface-container-lowest)',
+                      borderColor: marketTab === id ? 'var(--secondary-container)' : 'var(--card-border)',
+                      color: marketTab === id ? 'var(--on-secondary)' : 'var(--on-surface-variant)',
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {marketTab === 'demand' ? (
+                <MarketIntelligenceView analytics={a} holidays={overview.holidays} properties={overview.properties} />
+              ) : (
+                <CompetitorAnalysisView
+                  analytics={a}
+                  onInspectProperty={(pid) => {
+                    setSelectedPropertyId(pid);
+                    setCmdTab('queue');
+                    setActiveNav('pricing-command');
+                  }}
+                />
+              )}
+            </div>
           )}
 
-          {/* ===================== PRICING RULES ===================== */}
-          {activeNav === 'pricing-rules' && overview && (
-            <PricingRulesView
-              properties={overview.properties}
-              onSavePolicy={(pid, patch) => void handlePolicySave(pid, patch)}
-              onOpenSimulator={() => setShowSimulator(true)}
-              busy={Boolean(busyMessage)}
-            />
+          {/* ===================== 04 PREDICTIVE INTELLIGENCE ===================== */}
+          {activeNav === 'predictive-ml' && a && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ['forecasts', 'Forecasts, Elasticity & Lead-Time Risk'],
+                    ['models', 'ML Models & Shadow Divergence'],
+                    ['reports', 'Performance Ledger & CSV Export'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    onClick={() => setMlTab(id)}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                    style={{
+                      backgroundColor: mlTab === id ? 'var(--secondary-container)' : 'var(--surface-container-lowest)',
+                      borderColor: mlTab === id ? 'var(--secondary-container)' : 'var(--card-border)',
+                      color: mlTab === id ? 'var(--on-secondary)' : 'var(--on-surface-variant)',
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {mlTab === 'forecasts' && (
+                <RevenueForecastingView analytics={a} totalRecommendations={recommendations.length} />
+              )}
+              {mlTab === 'models' && <MlShadowLabView />}
+              {mlTab === 'reports' && (
+                <PerformanceReportsView analytics={a} onExportCsv={handleExportCsv} />
+              )}
+            </div>
           )}
 
-          {/* ===================== PUBLISHING & AUDIT ===================== */}
-          {activeNav === 'audit' && overview && (
-            <PublishingAndAuditView
-              jobs={overview.jobs}
-              auditEvents={overview.auditEvents}
-              onRollback={(jobId, propName, stayDate) =>
-                void handleAction(
-                  { action: 'rollback', jobId },
-                  `Rolled back ${propName} (${stayDate}) via PMS.`
-                )
-              }
-              busy={Boolean(busyMessage)}
-            />
-          )}
-
-          {/* ===================== WORKSPACE SETTINGS (NEW) ===================== */}
-          {activeNav === 'settings' && overview && (
-            <WorkspaceSettingsView
-              properties={overview.properties}
-              emergencyPause={overview.emergencyPause}
-              pmsBridgeConfigured={overview.pmsBridgeConfigured}
-              onToggleEmergencyPause={() => void handleToggleEmergencyPause()}
-              onOpenMlLab={() => setActiveNav('ml-lab')}
-              busy={Boolean(busyMessage)}
-            />
-          )}
-
-          {/* ===================== INTEGRATIONS VIEW ===================== */}
-          {activeNav === 'integrations' && overview && (
-            <IntegrationsView
-              pmsBridgeConfigured={overview.pmsBridgeConfigured}
-              properties={overview.properties}
-              totalReservations={overview.analytics.totalReservations}
-              holidayCount={overview.holidays.length}
-              onSyncPmsNow={() => void handleSyncPmsNow()}
-              busy={Boolean(busyMessage)}
-            />
-          )}
-
-          {/* ===================== 4 DISTINCT ANALYTICS & REPORTS PAGES ===================== */}
-          {activeNav === 'market-intelligence' && a && overview && (
-            <MarketIntelligenceView analytics={a} holidays={overview.holidays} />
-          )}
-          {activeNav === 'competitor-analysis' && a && (
-            <CompetitorAnalysisView
+          {/* ===================== 05 REVENUE STRATEGY & SIMULATION ===================== */}
+          {activeNav === 'strategy-sim' && a && overview && (
+            <StrategySimulationView
               analytics={a}
-              onInspectProperty={(pid) => {
-                setSelectedPropertyId(pid);
-                setActiveNav('dynamic-pricing');
-              }}
+              properties={overview.properties}
+              holidays={overview.holidays}
             />
           )}
-          {activeNav === 'revenue-forecasting' && a && (
-            <RevenueForecastingView analytics={a} totalRecommendations={recommendations.length} />
+
+          {/* ===================== 07 AUTOMATION & DISTRIBUTION ===================== */}
+          {activeNav === 'automation-dist' && overview && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ['rules', 'Pricing Rules & Safeguards'],
+                    ['integrations', 'PMS & Channel Integrations'],
+                    ['publishing', 'Publishing Queue & Rollback'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    onClick={() => setAutoTab(id)}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                    style={{
+                      backgroundColor: autoTab === id ? 'var(--secondary-container)' : 'var(--surface-container-lowest)',
+                      borderColor: autoTab === id ? 'var(--secondary-container)' : 'var(--card-border)',
+                      color: autoTab === id ? 'var(--on-secondary)' : 'var(--on-surface-variant)',
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {autoTab === 'rules' && (
+                <PricingRulesView
+                  properties={overview.properties}
+                  onSavePolicy={(pid, patch) => void handlePolicySave(pid, patch)}
+                  onOpenSimulator={() => setActiveNav('strategy-sim')}
+                  busy={Boolean(busyMessage)}
+                />
+              )}
+              {autoTab === 'integrations' && (
+                <IntegrationsView
+                  pmsBridgeConfigured={overview.pmsBridgeConfigured}
+                  properties={overview.properties}
+                  totalReservations={overview.analytics.totalReservations}
+                  holidayCount={overview.holidays.length}
+                  onSyncPmsNow={() => void handleSyncPmsNow()}
+                  busy={Boolean(busyMessage)}
+                />
+              )}
+              {autoTab === 'publishing' && (
+                <PublishingAndAuditView
+                  jobs={overview.jobs}
+                  auditEvents={overview.auditEvents}
+                  onRollback={(jobId, propName, stayDate) =>
+                    void handleAction(
+                      { action: 'rollback', jobId },
+                      `Rolled back ${propName} (${stayDate}) via PMS.`
+                    )
+                  }
+                  busy={Boolean(busyMessage)}
+                />
+              )}
+            </div>
           )}
-          {activeNav === 'performance-reports' && a && (
-            <PerformanceReportsView analytics={a} onExportCsv={handleExportCsv} />
+
+          {/* ===================== 08 MODEL GOVERNANCE & SYSTEM CONTROL ===================== */}
+          {activeNav === 'governance-control' && overview && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ['registry', 'Model Registry & Shadow Lab'],
+                    ['settings', 'System, RBAC & Release Gates'],
+                    ['audit', 'Publishing & Audit Trail'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    onClick={() => setGovTab(id)}
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                    style={{
+                      backgroundColor: govTab === id ? 'var(--secondary-container)' : 'var(--surface-container-lowest)',
+                      borderColor: govTab === id ? 'var(--secondary-container)' : 'var(--card-border)',
+                      color: govTab === id ? 'var(--on-secondary)' : 'var(--on-surface-variant)',
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {govTab === 'registry' && <MlShadowLabView />}
+              {govTab === 'settings' && (
+                <WorkspaceSettingsView
+                  properties={overview.properties}
+                  emergencyPause={overview.emergencyPause}
+                  pmsBridgeConfigured={overview.pmsBridgeConfigured}
+                  onToggleEmergencyPause={() => void handleToggleEmergencyPause()}
+                  onOpenMlLab={() => setGovTab('registry')}
+                  busy={Boolean(busyMessage)}
+                />
+              )}
+              {govTab === 'audit' && (
+                <PublishingAndAuditView
+                  jobs={overview.jobs}
+                  auditEvents={overview.auditEvents}
+                  onRollback={(jobId, propName, stayDate) =>
+                    void handleAction(
+                      { action: 'rollback', jobId },
+                      `Rolled back ${propName} (${stayDate}) via PMS.`
+                    )
+                  }
+                  busy={Boolean(busyMessage)}
+                />
+              )}
+            </div>
           )}
         </main>
       </div>

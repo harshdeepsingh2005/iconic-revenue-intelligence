@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { db } from '@/lib/db';
+import { authorizeRequest } from '@/lib/auth/session';
 import { setGlobalEmergencyPause } from '@/lib/publishing/service';
 
 const PolicyUpdateSchema = z.object({
@@ -32,8 +33,21 @@ export async function PUT(req: NextRequest) {
 
     const input = parsed.data;
     if (input.type === 'emergency_pause') {
-      const state = await setGlobalEmergencyPause(Boolean(input.emergencyPause), input.actor);
+      const auth = authorizeRequest(req, 'emergency_pause');
+      if (!auth.ok) {
+        return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
+      }
+      const actor = auth.actor.authenticated ? auth.actor.email : input.actor;
+      const state = await setGlobalEmergencyPause(Boolean(input.emergencyPause), actor);
       return NextResponse.json({ success: true, data: { emergencyPause: state } });
+    }
+
+    const ruleAuth = authorizeRequest(
+      req,
+      input.autoPublishEnabled !== undefined ? 'toggle_auto_publish' : 'manage_rules'
+    );
+    if (!ruleAuth.ok) {
+      return NextResponse.json({ success: false, error: ruleAuth.error }, { status: ruleAuth.status });
     }
 
     if (!input.propertyId) {

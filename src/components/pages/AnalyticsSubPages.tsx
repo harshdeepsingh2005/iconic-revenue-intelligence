@@ -8,7 +8,10 @@ import {
   LiveDemandIntelligenceSection,
   MlGovernanceAndBacktestSection,
   MlHorizonForecastStrip,
+  PriceElasticityAndPropertyForecastSection,
+  useMlWorkspaceData,
 } from './MlLiveDemandPanels';
+import { GeoDemandMap } from './GeoDemandMap';
 import { StatusBadge } from '../StatusBadge';
 
 export interface AnalyticsData {
@@ -37,11 +40,23 @@ const formatGbp = (n: number) =>
 export function MarketIntelligenceView({
   analytics,
   holidays,
+  properties = [],
 }: {
   analytics: AnalyticsData;
   holidays: Array<{ date: string; title: string }>;
+  properties?: Array<{
+    id: string;
+    name: string;
+    city: string | null;
+    bedrooms: number;
+    baseRate: number;
+    latitude?: number | null;
+    longitude?: number | null;
+    coordinateStatus?: string;
+  }>;
 }) {
   const maxDowAdr = Math.max(...analytics.byDayOfWeek.map((d) => d.adr), 1);
+  const { data: mlData } = useMlWorkspaceData();
 
   const submarkets = useMemo(() => {
     const groups = new Map<string, MatrixPropertyRow[]>();
@@ -235,6 +250,11 @@ export function MarketIntelligenceView({
           </div>
         </div>
       </div>
+
+      <GeoDemandMap
+        properties={properties}
+        attractions={mlData?.attractions || []}
+      />
 
       <LiveDemandIntelligenceSection />
     </div>
@@ -479,6 +499,9 @@ export function RevenueForecastingView({
 
       {/* 7 / 14 / 30 / 60-Day Probabilistic Horizon Strip */}
       <MlHorizonForecastStrip scenarioFactor={scenarioFactor} />
+
+      {/* Property-Level 30d Forecasts & Evidence-Based Elasticity */}
+      <PriceElasticityAndPropertyForecastSection />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <RevenuePacingChart

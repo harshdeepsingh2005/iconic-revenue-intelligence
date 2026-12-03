@@ -18,16 +18,23 @@ export interface ProviderSyncResult {
   message: string;
 }
 
+export interface CompetitorMarketProvider {
+  readonly id: string;
+  testConnection(organisationId: string): Promise<ProviderSyncResult>;
+  syncObservations(organisationId: string): Promise<ProviderSyncResult>;
+}
+
 const CompetitorObservationInputSchema = z.object({
   propertyId: z.string().min(1).optional(),
   submarket: z.string().min(1),
   competitorName: z.string().min(1),
   stayDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  observedRate: z.number().finite().positive(),
+  observedRate: z.number().finite().positive().max(25000),
   available: z.boolean().default(true),
   minStay: z.number().int().min(1).max(30).optional(),
-  currency: z.string().length(3).default('GBP'),
+  currency: z.string().trim().length(3).transform((c) => c.toUpperCase()).default('GBP'),
   source: z.string().min(1),
+  observedAt: z.string().datetime().optional(),
   confidenceScore: z.number().min(0).max(1).default(0.8),
 });
 
@@ -104,14 +111,34 @@ export async function syncExternalCompetitorMarketProvider(
   }
 
   try {
-    const res = await fetcher(endpointUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(8000),
-    });
+    const doFetch = () =>
+      fetcher(endpointUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+
+    let res = await doFetch();
+    // Bounded single retry on transient 429 rate-limit or 503 service unavailable
+    if (res.status === 429 || res.status === 503) {
+      await new Promise((r) => setTimeout(r, 50));
+      res = await doFetch();
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      const msg = `Provider authentication failed (HTTP ${res.status})`;
+      await updateConfig('Error', msg);
+      return {
+        provider: 'CompetitorMarketFeed',
+        status: 'Error',
+        recordsIngested: 0,
+        deduplicatedCount: 0,
+        message: msg,
+      };
+    }
 
     if (!res.ok) {
       const msg = `Provider HTTP ${res.status} ${res.statusText}`;
@@ -139,9 +166,19 @@ export async function syncExternalCompetitorMarketProvider(
       };
     }
 
-    const items = parsed.data.observations;
+    const expectedCurrency = (process.env.MARKET_DATA_CURRENCY || 'GBP').toUpperCase();
+    const staleCutoffMs = Date.now() - 72 * 3600_000;
+    const items = parsed.data.observations.filter((obs) => {
+      if (obs.currency !== expectedCurrency) return false;
+      if (obs.observedAt && new Date(obs.observedAt).getTime() < staleCutoffMs) return false;
+      return true;
+    });
+
     if (items.length === 0) {
-      const msg = 'Provider responded HTTP 200 with 0 observations.';
+      const msg =
+        parsed.data.observations.length > 0
+          ? `All ${parsed.data.observations.length} observations rejected due to currency mismatch (!=${expectedCurrency}) or staleness (>72h).`
+          : 'Provider responded HTTP 200 with 0 observations.';
       await updateConfig('Error', msg);
       return {
         provider: 'CompetitorMarketFeed',

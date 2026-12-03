@@ -134,13 +134,19 @@ export async function POST(req: NextRequest) {
 
     switch (body.action) {
       case 'sync_demand_and_features': {
-        const demandRes = await syncLocalAttractionsAndBankHolidayEvents();
-        const featRes = await buildPropertyDateFeatures({ horizonDays: body.horizonDays ?? 30 });
+        const demandRes = await syncLocalAttractionsAndBankHolidayEvents(orgId);
+        const featRes = await buildPropertyDateFeatures({
+          organisationId: orgId,
+          horizonDays: body.horizonDays ?? 30,
+        });
         return NextResponse.json({ success: true, data: { demandRes, featRes } });
       }
       case 'train_and_backtest': {
-        await syncLocalAttractionsAndBankHolidayEvents();
-        const featRes = await buildPropertyDateFeatures({ horizonDays: body.horizonDays ?? 30 });
+        await syncLocalAttractionsAndBankHolidayEvents(orgId);
+        const featRes = await buildPropertyDateFeatures({
+          organisationId: orgId,
+          horizonDays: body.horizonDays ?? 30,
+        });
         const mlRes = await trainAndBacktestAllModels({
           activatePassing: body.activatePassing ?? false,
           organisationId: orgId,
@@ -148,7 +154,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ success: true, data: { featRes, mlRes } });
       }
       case 'process_inbox': {
-        const inboxRes = await processPendingPmsEvents(25);
+        const inboxRes = await processPendingPmsEvents(25, orgId);
         return NextResponse.json({ success: true, data: inboxRes });
       }
       case 'replay_inbox_event': {

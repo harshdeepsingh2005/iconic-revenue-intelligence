@@ -1,6 +1,6 @@
 # Security Remediation Report
 
-**Status:** Implemented & Tested (`src/lib/security-and-safeguards.test.ts`)
+**Status:** Implemented & Tested (`src/lib/security-and-safeguards.test.ts`, `src/lib/remediation-regression.test.ts`)
 
 ## Implemented & Tested Controls
 1. **Fail-Closed Production Authentication (`src/lib/auth/session.ts`)**:
@@ -15,10 +15,11 @@
    - `ensureDefaultOrgAndUsers()` is skipped when `NODE_ENV === 'production'`.
    - `switch_role` returns `403` whenever `NODE_ENV === 'production'` or `ENFORCE_AUTH === 'true'`.
    - `create_user` requires `Admin` (`manage_users`), enforces `USER_ROLES` allowlist, enforces minimum 8-character password, and scopes creation to `auth.actor.organisationId`.
-4. **Shared Rate Limiting (`checkRateLimitAsync`, `getClientIp`)**:
-   - Uses Upstash Redis REST pipeline when `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` are configured, with a bounded in-memory sliding-window fallback for local dev/test.
+4. **Fail-Closed Production Rate Limiting (`checkRateLimitAsync`, `getRateLimiterHealth`, `pruneRateLimitBuckets`)**:
+   - Uses Upstash Redis REST pipeline (`2.5s` timeout) when `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` are configured.
+   - In `NODE_ENV === 'production'`, if Redis is configured and times out, errors, or returns malformed data, `checkRateLimitAsync` fails closed (`{ allowed: false, backend: 'redis_unavailable' }`) rather than silently downgrading to per-process memory.
+   - Memory fallback buckets truncate keys (`<= 128` chars) and prune expired/excess entries (`MAX_MEMORY_BUCKETS = 2000`).
    - Ignores untrusted `X-Forwarded-For` headers unless `TRUST_PROXY=true`.
-   - Applied across `/api/auth`, `/api/recommendations/action`, `/api/rules`, `/api/pricing/run`, `/api/ml`, and `/api/integrations/sync-pms`.
 
 ## Remaining / Operational Notes
 - `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` must be provisioned in production for multi-instance shared rate limiting.

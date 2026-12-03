@@ -156,9 +156,12 @@ export interface TrainedMlSuite {
   versionTag: string;
 }
 
-export async function loadActiveMlSuite(): Promise<TrainedMlSuite> {
+export async function loadActiveMlSuite(organisationId: string): Promise<TrainedMlSuite> {
+  if (!organisationId || !organisationId.trim()) {
+    throw new Error('loadActiveMlSuite requires a valid organisationId.');
+  }
   const models = await db.modelVersion.findMany({
-    where: { deploymentStatus: { in: ['Active', 'Shadow'] } },
+    where: { organisationId, deploymentStatus: { in: ['Active', 'Shadow'] } },
     orderBy: [{ deploymentStatus: 'asc' }, { createdAt: 'desc' }], // 'Active' sorts before 'Shadow'
   });
 
@@ -338,14 +341,23 @@ export function optimiseRateConstrained(params: {
     [0.05, 0.96]
   );
 
-  const elasticity = params.suite.elasticity?.elasticity ?? CONSERVATIVE_ELASTICITY_FALLBACK;
+  const elasticityObj = params.suite.elasticity;
+  const elasticity = elasticityObj?.elasticity ?? CONSERVATIVE_ELASTICITY_FALLBACK;
+  const weakElasticity = !elasticityObj?.usableForOptimisation;
+  const optLow = weakElasticity
+    ? Math.min(high, Math.max(low, Math.round(referenceRate * 0.92)))
+    : low;
+  const optHigh = weakElasticity
+    ? Math.max(low, Math.min(high, Math.round(referenceRate * 1.08)))
+    : high;
+
   let bestRate = Math.round(referenceRate / step) * step;
-  bestRate = Math.max(low, Math.min(high, bestRate));
+  bestRate = Math.max(optLow, Math.min(optHigh, bestRate));
   let bestNetRev = -1;
   let bestOccProb = baseOccProb;
 
-  const stride = high - low > 120 ? Math.max(step, Math.round((high - low) / 30)) : step;
-  for (let cand = low; cand <= high; cand += stride) {
+  const stride = optHigh - optLow > 120 ? Math.max(step, Math.round((optHigh - optLow) / 30)) : step;
+  for (let cand = optLow; cand <= optHigh; cand += stride) {
     const ratio = cand / Math.max(1, referenceRate);
     const adjOccProb = Math.max(0.05, Math.min(0.98, baseOccProb * Math.pow(ratio, elasticity)));
     const netRev = cand * adjOccProb * (1 - cancelProb);
@@ -378,20 +390,28 @@ export async function trainAndBacktestAllModels(options?: {
   activatePassing?: boolean;
   organisationId?: string;
 }) {
-  const organisationId = options?.organisationId || 'org_iconic_spaces';
-  const activatePassing = options?.activatePassing ?? true;
+  const organisationId = options?.organisationId?.trim();
+  if (!organisationId) {
+    throw new Error('trainAndBacktestAllModels requires a non-empty organisationId.');
+  }
+  const activatePassing = options?.activatePassing ?? false;
   const now = new Date();
   const todayStr = toDateStr(now);
   const runTag = now.toISOString().slice(11, 19).replace(/:/g, '');
   const versionStamp = `ml-${todayStr}-${runTag}`;
-  const [properties, reservations, holidays, attractionLinks, histSnapshots, featureCount] = await Promise.all([
+  const [properties, reservations, holidays, attractionLinks, histSnapshots, blockedDates, featureCount] = await Promise.all([
     db.property.findMany({ where: { organisationId }, orderBy: { id: 'asc' } }),
     db.reservation.findMany({ where: { property: { organisationId } }, orderBy: { checkInDate: 'asc' } }),
     db.ukBankHoliday.findMany(),
     db.propertyLocationRelevance.findMany({ where: { targetType: 'attraction', property: { organisationId } } }),
     db.dailyRateSnapshot.findMany({
       where: { stayDate: { lte: todayStr }, property: { organisationId } },
-      select: { propertyId: true, stayDate: true, rate: true },
+      orderBy: { capturedAt: 'desc' },
+      select: { propertyId: true, stayDate: true, rate: true, capturedAt: true, minStay: true },
+    }),
+    db.blockedDate.findMany({
+      where: { property: { organisationId } },
+      select: { propertyId: true, startDate: true, endDate: true },
     }),
     db.propertyDateFeature.count({ where: { property: { organisationId } } }),
   ]);
@@ -477,32 +497,29 @@ export async function trainAndBacktestAllModels(options?: {
   ].sort((a, b) => a.metrics.mae - b.metrics.mae);
 
   const adrWinnerFamily = adrCandidates[0].family;
-  for (let i = 0; i < adrCandidates.length; i++) {
-    const c = adrCandidates[i];
+  const adrPendingModels = adrCandidates.map((c, i) => {
     const beatsBaseline = c.metrics.mae <= adrBaselineMetrics.mae;
-    const status = activatePassing && i === 0 && beatsBaseline ? 'Active' : 'Shadow';
-    await db.modelVersion.create({
-      data: {
-        name: c.name,
-        modelFamily: c.family,
-        version: `${versionStamp}-${c.suffix}`,
-        targetMetric: 'adr_demand',
-        trainWindowStart: splits.train[0]?.checkInStr || todayStr,
-        trainWindowEnd: splits.train[splits.train.length - 1]?.checkInStr || todayStr,
-        valWindowStart: splits.val[0]?.checkInStr || todayStr,
-        valWindowEnd: splits.val[splits.val.length - 1]?.checkInStr || todayStr,
-        testWindowStart: splits.test[0]?.checkInStr || todayStr,
-        testWindowEnd: splits.test[splits.test.length - 1]?.checkInStr || todayStr,
-        sampleCount: trainAdr.length + testAdr.length,
-        featureSchemaJson: JSON.stringify(ML_FEATURE_SCHEMA),
-        artifactJson: JSON.stringify(c.artifact),
-        metricsJson: JSON.stringify(c.metrics),
-        baselineMetricsJson: JSON.stringify(adrBaselineMetrics),
-        deploymentStatus: status,
-        notes: `${c.family} evaluated on chronological 70/15/15 split vs Property.baseRate naive baseline.`,
-      },
-    });
-  }
+    return {
+      organisationId,
+      name: c.name,
+      modelFamily: c.family,
+      version: `${versionStamp}-${c.suffix}`,
+      targetMetric: 'adr_demand',
+      trainWindowStart: splits.train[0]?.checkInStr || todayStr,
+      trainWindowEnd: splits.train[splits.train.length - 1]?.checkInStr || todayStr,
+      valWindowStart: splits.val[0]?.checkInStr || todayStr,
+      valWindowEnd: splits.val[splits.val.length - 1]?.checkInStr || todayStr,
+      testWindowStart: splits.test[0]?.checkInStr || todayStr,
+      testWindowEnd: splits.test[splits.test.length - 1]?.checkInStr || todayStr,
+      sampleCount: trainAdr.length + testAdr.length,
+      featureSchemaJson: JSON.stringify(ML_FEATURE_SCHEMA),
+      artifactJson: JSON.stringify(c.artifact),
+      metricsJson: JSON.stringify(c.metrics),
+      baselineMetricsJson: JSON.stringify(adrBaselineMetrics),
+      deploymentStatus: activatePassing && i === 0 && beatsBaseline ? 'Active' : 'Shadow',
+      notes: `${c.family} evaluated on chronological 70/15/15 split vs Property.baseRate naive baseline.`,
+    };
+  });
 
   // --- B. Cancellation Risk Classifiers (Logistic + GBDT Binomial Deviance) ---
   const cancelTrainX = splits.train.map((r) => r.x);
@@ -523,31 +540,29 @@ export async function trainAndBacktestAllModels(options?: {
     { name: 'Iconic GBDT Cancellation Risk Classifier', family: 'GradientBoostedTrees', suffix: 'gbdt-cancel', artifact: gbdtCancel, metrics: gbdtCancelMetrics },
   ].sort((a, b) => a.metrics.brierScore - b.metrics.brierScore);
 
-  for (let i = 0; i < cancelCandidates.length; i++) {
-    const c = cancelCandidates[i];
+  const cancelPendingModels = cancelCandidates.map((c, i) => {
     const beatsBaseline = c.metrics.brierScore <= cancelBaseline.brierScore;
-    await db.modelVersion.create({
-      data: {
-        name: c.name,
-        modelFamily: c.family,
-        version: `${versionStamp}-${c.suffix}`,
-        targetMetric: 'cancellation_prob',
-        trainWindowStart: splits.train[0]?.checkInStr || todayStr,
-        trainWindowEnd: splits.train[splits.train.length - 1]?.checkInStr || todayStr,
-        valWindowStart: splits.val[0]?.checkInStr || todayStr,
-        valWindowEnd: splits.val[splits.val.length - 1]?.checkInStr || todayStr,
-        testWindowStart: splits.test[0]?.checkInStr || todayStr,
-        testWindowEnd: splits.test[splits.test.length - 1]?.checkInStr || todayStr,
-        sampleCount: bookingRows.length,
-        featureSchemaJson: JSON.stringify(ML_FEATURE_SCHEMA),
-        artifactJson: JSON.stringify(c.artifact),
-        metricsJson: JSON.stringify(c.metrics),
-        baselineMetricsJson: JSON.stringify(cancelBaseline),
-        deploymentStatus: activatePassing && i === 0 && beatsBaseline ? 'Active' : 'Shadow',
-        notes: `${c.family} predicting cancellation risk against trailing portfolio cancellation prior.`,
-      },
-    });
-  }
+    return {
+      organisationId,
+      name: c.name,
+      modelFamily: c.family,
+      version: `${versionStamp}-${c.suffix}`,
+      targetMetric: 'cancellation_prob',
+      trainWindowStart: splits.train[0]?.checkInStr || todayStr,
+      trainWindowEnd: splits.train[splits.train.length - 1]?.checkInStr || todayStr,
+      valWindowStart: splits.val[0]?.checkInStr || todayStr,
+      valWindowEnd: splits.val[splits.val.length - 1]?.checkInStr || todayStr,
+      testWindowStart: splits.test[0]?.checkInStr || todayStr,
+      testWindowEnd: splits.test[splits.test.length - 1]?.checkInStr || todayStr,
+      sampleCount: bookingRows.length,
+      featureSchemaJson: JSON.stringify(ML_FEATURE_SCHEMA),
+      artifactJson: JSON.stringify(c.artifact),
+      metricsJson: JSON.stringify(c.metrics),
+      baselineMetricsJson: JSON.stringify(cancelBaseline),
+      deploymentStatus: activatePassing && i === 0 && beatsBaseline ? 'Active' : 'Shadow',
+      notes: `${c.family} predicting cancellation risk against trailing portfolio cancellation prior.`,
+    };
+  });
 
   // --- C. Causal Property×Night Occupancy Matrix & Advanced Classifiers ---
   const minHistDateStr = bookingRows[0]?.checkInStr || todayStr;
@@ -642,31 +657,29 @@ export async function trainAndBacktestAllModels(options?: {
     { name: 'Iconic Gradient Boosted Occupancy Classifier', family: 'GradientBoostedTrees', suffix: 'gbdt-occ', artifact: gbdtOcc, metrics: gbdtOccMetrics },
   ].sort((a, b) => a.metrics.brierScore - b.metrics.brierScore);
 
-  for (let i = 0; i < occCandidates.length; i++) {
-    const c = occCandidates[i];
+  const occPendingModels = occCandidates.map((c, i) => {
     const beatsBaseline = c.metrics.brierScore <= occBaseline.brierScore;
-    await db.modelVersion.create({
-      data: {
-        name: c.name,
-        modelFamily: c.family,
-        version: `${versionStamp}-${c.suffix}`,
-        targetMetric: 'occupancy_prob',
-        trainWindowStart: occSplits.train[0]?.date || todayStr,
-        trainWindowEnd: occSplits.train[occSplits.train.length - 1]?.date || todayStr,
-        valWindowStart: occSplits.val[0]?.date || todayStr,
-        valWindowEnd: occSplits.val[occSplits.val.length - 1]?.date || todayStr,
-        testWindowStart: occSplits.test[0]?.date || todayStr,
-        testWindowEnd: occSplits.test[occSplits.test.length - 1]?.date || todayStr,
-        sampleCount: dailyGrid.length,
-        featureSchemaJson: JSON.stringify(OCCUPANCY_FEATURE_SCHEMA),
-        artifactJson: JSON.stringify(c.artifact),
-        metricsJson: JSON.stringify(c.metrics),
-        baselineMetricsJson: JSON.stringify(occBaseline),
-        deploymentStatus: activatePassing && i === 0 && beatsBaseline ? 'Active' : 'Shadow',
-        notes: `${c.family} using strictly causal 7d/28d property momentum + spatial POI relevance.`,
-      },
-    });
-  }
+    return {
+      organisationId,
+      name: c.name,
+      modelFamily: c.family,
+      version: `${versionStamp}-${c.suffix}`,
+      targetMetric: 'occupancy_prob',
+      trainWindowStart: occSplits.train[0]?.date || todayStr,
+      trainWindowEnd: occSplits.train[occSplits.train.length - 1]?.date || todayStr,
+      valWindowStart: occSplits.val[0]?.date || todayStr,
+      valWindowEnd: occSplits.val[occSplits.val.length - 1]?.date || todayStr,
+      testWindowStart: occSplits.test[0]?.date || todayStr,
+      testWindowEnd: occSplits.test[occSplits.test.length - 1]?.date || todayStr,
+      sampleCount: dailyGrid.length,
+      featureSchemaJson: JSON.stringify(OCCUPANCY_FEATURE_SCHEMA),
+      artifactJson: JSON.stringify(c.artifact),
+      metricsJson: JSON.stringify(c.metrics),
+      baselineMetricsJson: JSON.stringify(occBaseline),
+      deploymentStatus: activatePassing && i === 0 && beatsBaseline ? 'Active' : 'Shadow',
+      notes: `${c.family} using strictly causal 7d/28d property momentum + spatial POI relevance.`,
+    };
+  });
 
   // --- D. Ridge-Autoregressive AR(1,7,14) + Exogenous Portfolio Horizon Forecaster ---
   const dailyPortfolioSeries = calendarDays.map((ds, idx) => {
@@ -735,13 +748,37 @@ export async function trainAndBacktestAllModels(options?: {
     testActualOcc.map(() => trainOverallMean)
   );
 
-  // Evidence-based price elasticity over historical offered-rate snapshots + outcomes
-  const elasticityObs: ElasticityObservation[] = [];
+  // Build blocked/censored set for elasticity observation filtering
+  const blockedSet = new Set<string>();
+  for (const b of blockedDates) {
+    const cur = new Date(`${toDateStr(b.startDate)}T00:00:00.000Z`);
+    const end = new Date(`${toDateStr(b.endDate)}T00:00:00.000Z`);
+    let g = 0;
+    while (cur <= end && g < 180) {
+      blockedSet.add(`${b.propertyId}::${toDateStr(cur)}`);
+      cur.setUTCDate(cur.getUTCDate() + 1);
+      g++;
+    }
+  }
+
+  // Deduplicate snapshots per (propertyId, stayDate) — latest capturedAt wins so duplicate snapshots never inflate sample size
+  const latestSnapshotByPropDate = new Map<string, (typeof histSnapshots)[number]>();
   for (const snap of histSnapshots) {
+    const key = `${snap.propertyId}::${snap.stayDate}`;
+    if (!latestSnapshotByPropDate.has(key)) {
+      latestSnapshotByPropDate.set(key, snap);
+    }
+  }
+
+  // Evidence-based price elasticity over deduplicated offered-rate snapshots + outcomes
+  const elasticityObs: ElasticityObservation[] = [];
+  for (const [key, snap] of latestSnapshotByPropDate.entries()) {
     const p = propMap.get(snap.propertyId);
     if (!p) continue;
     const dt = new Date(`${snap.stayDate}T12:00:00.000Z`);
     const dow = dt.getUTCDay();
+    const isBooked = occSet.has(key) ? 1 : 0;
+    const isBlocked = blockedSet.has(key);
     elasticityObs.push({
       propertyId: snap.propertyId,
       stayDate: snap.stayDate,
@@ -750,22 +787,20 @@ export async function trainAndBacktestAllModels(options?: {
       bedrooms: p.bedrooms,
       isWeekend: dow === 5 || dow === 6,
       month: dt.getUTCMonth() + 1,
-      booked: occSet.has(`${snap.propertyId}::${snap.stayDate}`) ? 1 : 0,
+      isHoliday: holidaySet.has(snap.stayDate),
+      available: isBlocked && isBooked === 0 ? false : true,
+      booked: isBooked,
     });
   }
   const elasticityResult = estimatePriceElasticity(elasticityObs);
 
-  // Safely archive prior models of the same organisation only AFTER all candidates are computed & validated
-  await db.modelVersion.updateMany({
-    where: {
-      organisationId,
-      deploymentStatus: { in: activatePassing ? ['Active', 'Shadow'] : ['Shadow'] },
-    },
-    data: { deploymentStatus: 'Archived' },
-  });
-
-  const forecastModelRecord = await db.modelVersion.create({
-    data: {
+  // Atomically archive ONLY superseded models and persist all validated candidates in one transaction.
+  // If training/validation failed earlier, no Active or Shadow models are touched.
+  const allPendingModels = [
+    ...adrPendingModels,
+    ...cancelPendingModels,
+    ...occPendingModels,
+    {
       organisationId,
       name: 'Iconic Ridge-Autoregressive Horizon Forecaster',
       modelFamily: 'RidgeAutoregressiveForecast',
@@ -787,6 +822,35 @@ export async function trainAndBacktestAllModels(options?: {
       deploymentStatus: activatePassing && forecastMetrics.mae <= forecastBaseline.mae ? 'Active' : 'Shadow',
       notes: `Seasonal AR(1,7,14)+Exogenous Ridge forecaster. ${elasticityResult.reason}`,
     },
+  ];
+
+  const forecastModelRecord = await db.$transaction(async (tx) => {
+    const targetsActivating = Array.from(
+      new Set(allPendingModels.filter((m) => m.deploymentStatus === 'Active').map((m) => m.targetMetric))
+    );
+    await tx.modelVersion.updateMany({
+      where: { organisationId, deploymentStatus: 'Shadow' },
+      data: { deploymentStatus: 'Archived' },
+    });
+    if (targetsActivating.length > 0) {
+      await tx.modelVersion.updateMany({
+        where: {
+          organisationId,
+          deploymentStatus: 'Active',
+          targetMetric: { in: targetsActivating },
+        },
+        data: { deploymentStatus: 'Archived' },
+      });
+    }
+
+    let createdForecast: { id: string } | null = null;
+    for (const m of allPendingModels) {
+      const created = await tx.modelVersion.create({ data: m });
+      if (m.targetMetric === 'occupancy_forecast') {
+        createdForecast = created;
+      }
+    }
+    return createdForecast!;
   });
 
   // Iterative recursive forward simulation over 60 days
@@ -894,6 +958,7 @@ export async function trainAndBacktestAllModels(options?: {
 
   await db.trainingDataset.create({
     data: {
+      organisationId,
       version: versionStamp,
       windowStart: minHistDateStr,
       windowEnd: todayStr,
@@ -910,6 +975,7 @@ export async function trainAndBacktestAllModels(options?: {
 
   await db.forecastRun.create({
     data: {
+      organisationId,
       modelVersionId: forecastModelRecord.id,
       horizonDays: 60,
       scope: `Portfolio (${properties.length} properties)`,
@@ -957,10 +1023,20 @@ export async function trainAndBacktestAllModels(options?: {
       ? Math.max(0, Math.min(18, Number((Math.max(0, adrLiftPct) * 0.65).toFixed(1))))
       : 0;
 
+  const holidayScopeKey =
+    organisationId === 'org_iconic_spaces'
+      ? 'portfolio::uk_bank_holiday'
+      : `${organisationId}::uk_bank_holiday`;
+  const liveEventScopeKey =
+    organisationId === 'org_iconic_spaces'
+      ? 'portfolio::local_concerts_and_sports'
+      : `${organisationId}::local_concerts_and_sports`;
+
   await db.eventImpactEstimate.upsert({
-    where: { scopeKey: 'portfolio::uk_bank_holiday' },
+    where: { scopeKey: holidayScopeKey },
     create: {
-      scopeKey: 'portfolio::uk_bank_holiday',
+      organisationId,
+      scopeKey: holidayScopeKey,
       eventType: 'PublicHoliday',
       propertyId: null,
       treatedNights: treatedOcc.length,
@@ -994,9 +1070,10 @@ export async function trainAndBacktestAllModels(options?: {
   });
 
   await db.eventImpactEstimate.upsert({
-    where: { scopeKey: 'portfolio::local_concerts_and_sports' },
+    where: { scopeKey: liveEventScopeKey },
     create: {
-      scopeKey: 'portfolio::local_concerts_and_sports',
+      organisationId,
+      scopeKey: liveEventScopeKey,
       eventType: 'LiveEvent / Stadium',
       propertyId: null,
       treatedNights: 0,

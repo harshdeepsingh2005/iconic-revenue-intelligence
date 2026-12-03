@@ -219,14 +219,15 @@ describe('Phase 3 & 4 — Price Elasticity & Competitor Provider Readiness', () 
 
     const obs = Array.from({ length: 140 }, (_, i) => {
       const highPrice = i % 2 === 0;
+      const month = i < 70 ? 7 : 8;
       return {
-        propertyId: i % 3 === 0 ? 'p1' : 'p2',
-        stayDate: `2026-07-${String((i % 28) + 1).padStart(2, '0')}`,
+        propertyId: `p${(i % 5) + 1}`,
+        stayDate: `2026-0${month}-${String((i % 28) + 1).padStart(2, '0')}`,
         offeredRate: highPrice ? 185 : 90,
         baseRate: 120,
         bedrooms: 2,
         isWeekend: i % 7 >= 5,
-        month: 7,
+        month,
         available: true,
         booked: highPrice ? (i % 8 === 0 ? 1 : 0) : (i % 4 === 0 ? 0 : 1),
       };

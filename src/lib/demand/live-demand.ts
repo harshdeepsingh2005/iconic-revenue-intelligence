@@ -176,7 +176,7 @@ export function getExternalSignalReadiness(): ExternalProviderStatus[] {
   ];
 }
 
-export async function syncLocalAttractionsAndBankHolidayEvents() {
+export async function syncLocalAttractionsAndBankHolidayEvents(organisationId = 'org_iconic_spaces') {
   for (const poi of CURATED_LOCAL_ATTRACTIONS) {
     await db.localAttraction.upsert({
       where: {
@@ -233,7 +233,7 @@ export async function syncLocalAttractionsAndBankHolidayEvents() {
     ticketmasterSynced = await syncTicketmasterDiscovery(tmKey);
   }
 
-  const relevanceLinks = await recomputePropertyLocationRelevance();
+  const relevanceLinks = await recomputePropertyLocationRelevance(organisationId);
   return {
     attractionsCount: CURATED_LOCAL_ATTRACTIONS.length,
     holidayEventsCount: holidays.length * 2,
@@ -318,14 +318,29 @@ async function syncTicketmasterDiscovery(apiKey: string): Promise<number> {
   return inserted;
 }
 
-export async function recomputePropertyLocationRelevance(): Promise<number> {
+/**
+ * Ownership Model:
+ * - `LocalAttraction` and `LocalEvent` are global shared geographic reference tables (public venues, bank holidays).
+ * - `PropertyLocationRelevance` is tenant-owned via `Property.organisationId`.
+ * Recomputes relevance ONLY for the specified `organisationId` inside a transaction after in-memory computation
+ * so a failure never leaves empty data and never touches another tenant's records.
+ */
+export async function recomputePropertyLocationRelevance(organisationId: string): Promise<number> {
+  if (!organisationId || !organisationId.trim()) {
+    throw new Error('recomputePropertyLocationRelevance requires a non-empty organisationId.');
+  }
+
   const [properties, attractions, events] = await Promise.all([
-    db.property.findMany(),
+    db.property.findMany({ where: { organisationId } }),
     db.localAttraction.findMany(),
     db.localEvent.findMany(),
   ]);
 
-  await db.propertyLocationRelevance.deleteMany({});
+  if (properties.length === 0) {
+    return 0;
+  }
+
+  const propIds = properties.map((p) => p.id);
   const rows: Array<{
     propertyId: string;
     targetType: string;
@@ -398,9 +413,14 @@ export async function recomputePropertyLocationRelevance(): Promise<number> {
     }
   }
 
-  for (let i = 0; i < rows.length; i += 200) {
-    await db.propertyLocationRelevance.createMany({ data: rows.slice(i, i + 200) });
-  }
+  await db.$transaction(async (tx) => {
+    await tx.propertyLocationRelevance.deleteMany({
+      where: { propertyId: { in: propIds } },
+    });
+    for (let i = 0; i < rows.length; i += 200) {
+      await tx.propertyLocationRelevance.createMany({ data: rows.slice(i, i + 200) });
+    }
+  });
 
   return rows.length;
 }

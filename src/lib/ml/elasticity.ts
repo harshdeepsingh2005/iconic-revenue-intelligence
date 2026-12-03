@@ -9,7 +9,8 @@ export interface ElasticityObservation {
   isWeekend: boolean;
   month: number;
   booked: number; // 1 = booked on stayDate, 0 = remained unbooked & available
-  available?: boolean; // false = blocked/censored (excluded from unbooked opportunity)
+  available?: boolean | 'unknown'; // false = blocked/censored, 'unknown' = unknown availability (excluded from unbooked opportunity)
+  observationTimestamp?: string;
   daysToArrival?: number;
   onTheBooksOccPct?: number;
   isHoliday?: boolean;
@@ -27,6 +28,8 @@ export interface PriceElasticityResult {
   bookedCount: number;
   unbookedCount: number;
   censoredCount: number;
+  unknownAvailabilityCount: number;
+  duplicateSnapshotsDropped: number;
   propertyCount: number;
   logPriceStdDev: number;
   estimatedPriceCoef: number;
@@ -43,6 +46,8 @@ function fallbackResult(params: {
   bookedCount: number;
   unbookedCount: number;
   censoredCount: number;
+  unknownAvailabilityCount: number;
+  duplicateSnapshotsDropped: number;
   propertyCount: number;
   logPriceStdDev: number;
   estimatedPriceCoef: number;
@@ -60,6 +65,8 @@ function fallbackResult(params: {
     bookedCount: params.bookedCount,
     unbookedCount: params.unbookedCount,
     censoredCount: params.censoredCount,
+    unknownAvailabilityCount: params.unknownAvailabilityCount,
+    duplicateSnapshotsDropped: params.duplicateSnapshotsDropped,
     propertyCount: params.propertyCount,
     logPriceStdDev: params.logPriceStdDev,
     estimatedPriceCoef: params.estimatedPriceCoef,
@@ -71,22 +78,47 @@ function fallbackResult(params: {
 }
 
 /**
- * Estimates booking-conversion price elasticity from paired offered rates (`DailyRateSnapshot`)
- * and stay-date booking outcomes, excluding censored/unavailable dates, applying property-level
- * within-unit demeaning (fixed effects), and controlling for weekend, seasonality, lead time, and holidays.
+ * Estimates booking-conversion price elasticity from deduplicated paired offered-rate exposures
+ * and stay-date booking outcomes.
  *
- * Explicitly checks sample size, offered-price variation, confidence interval sign, and negative demand slope.
- * When historical offered-price snapshots are missing, censored, or confounded (positive slope),
- * returns `InsufficientEvidence_ConservativeFallback` explicitly marked as an assumption.
+ * Safeguards:
+ * - Deduplicates repeated `(propertyId, stayDate)` snapshots (latest timestamp wins) so duplicates never inflate N.
+ * - Excludes censored (`available === false`) and unknown (`available === 'unknown'`) unbooked dates.
+ * - Applies within-property fixed-effects demeaning + weekend, seasonal, lead-time, OTB occupancy, and holiday controls.
+ * - Returns `InsufficientEvidence_ConservativeFallback` (`usableForOptimisation: false`, `isFallbackAssumption: true`)
+ *   when evidence is insufficient or confounded.
  */
 export function estimatePriceElasticity(observations: ElasticityObservation[]): PriceElasticityResult {
+  // 1. Deduplicate by (propertyId, stayDate) keeping latest observationTimestamp (or latest entry)
+  const dedupedMap = new Map<string, ElasticityObservation>();
+  let duplicateSnapshotsDropped = 0;
+  for (const obs of observations) {
+    const key = `${obs.propertyId}::${obs.stayDate}`;
+    const prev = dedupedMap.get(key);
+    if (!prev) {
+      dedupedMap.set(key, obs);
+    } else {
+      duplicateSnapshotsDropped++;
+      if (!prev.observationTimestamp || (obs.observationTimestamp && obs.observationTimestamp >= prev.observationTimestamp)) {
+        dedupedMap.set(key, obs);
+      }
+    }
+  }
+
   let censoredCount = 0;
+  let unknownAvailabilityCount = 0;
   const valid: ElasticityObservation[] = [];
 
-  for (const o of observations) {
-    if (o.available === false && o.booked === 0) {
-      censoredCount++;
-      continue;
+  for (const o of dedupedMap.values()) {
+    if (o.booked === 0) {
+      if (o.available === false) {
+        censoredCount++;
+        continue;
+      }
+      if (o.available === 'unknown') {
+        unknownAvailabilityCount++;
+        continue;
+      }
     }
     if (o.offeredRate > 0 && o.baseRate > 0 && Number.isFinite(o.offeredRate / o.baseRate)) {
       valid.push(o);
@@ -104,14 +136,16 @@ export function estimatePriceElasticity(observations: ElasticityObservation[]): 
       bookedCount,
       unbookedCount,
       censoredCount,
+      unknownAvailabilityCount,
+      duplicateSnapshotsDropped,
       propertyCount,
       logPriceStdDev: 0,
       estimatedPriceCoef: 0,
-      reason: `Insufficient paired uncensored observations (n=${valid.length}, booked=${bookedCount}, unbooked=${unbookedCount}, censored=${censoredCount}). Using conservative fallback assumption ${CONSERVATIVE_ELASTICITY_FALLBACK}.`,
+      reason: `Insufficient paired uncensored observations (n=${valid.length}, booked=${bookedCount}, unbooked=${unbookedCount}, censored=${censoredCount}, unknownAvail=${unknownAvailabilityCount}, dupDropped=${duplicateSnapshotsDropped}). Using conservative assumption ${CONSERVATIVE_ELASTICITY_FALLBACK}.`,
     });
   }
 
-  // Within-property demeaning (property fixed effects) on log(offeredRate / baseRate)
+  // 2. Within-property demeaning (property fixed effects) on log(offeredRate / baseRate)
   const propSum = new Map<string, { sum: number; count: number }>();
   const rawLogs = valid.map((o) => Math.log(o.offeredRate / o.baseRate));
   for (let i = 0; i < valid.length; i++) {
@@ -137,6 +171,8 @@ export function estimatePriceElasticity(observations: ElasticityObservation[]): 
       bookedCount,
       unbookedCount,
       censoredCount,
+      unknownAvailabilityCount,
+      duplicateSnapshotsDropped,
       propertyCount,
       logPriceStdDev: Number(stdLog.toFixed(4)),
       estimatedPriceCoef: 0,
@@ -153,6 +189,7 @@ export function estimatePriceElasticity(observations: ElasticityObservation[]): 
       Math.cos(angle),
       o.bedrooms,
       (o.daysToArrival ?? 14) / 30,
+      (o.onTheBooksOccPct ?? 40) / 100,
       o.isHoliday ? 1 : 0,
     ];
   });
@@ -163,7 +200,6 @@ export function estimatePriceElasticity(observations: ElasticityObservation[]): 
   const meanBooked = y.reduce((a, b) => a + b, 0) / y.length;
   const impliedElasticity = (1 - meanBooked) * rawPriceCoef;
 
-  // Approximate standard error of elasticity from Fisher information proxy: 1 / sqrt(n * p*(1-p) * var(logPrice))
   const fisherProxy = valid.length * Math.max(0.05, meanBooked * (1 - meanBooked)) * stdLog * stdLog;
   const standardError = Number(((1 - meanBooked) / Math.sqrt(Math.max(1e-6, fisherProxy))).toFixed(3));
   const ciLow = Number((impliedElasticity - 1.96 * standardError).toFixed(3));
@@ -175,10 +211,12 @@ export function estimatePriceElasticity(observations: ElasticityObservation[]): 
       bookedCount,
       unbookedCount,
       censoredCount,
+      unknownAvailabilityCount,
+      duplicateSnapshotsDropped,
       propertyCount,
       logPriceStdDev: Number(stdLog.toFixed(4)),
       estimatedPriceCoef: Number(rawPriceCoef.toFixed(3)),
-      reason: `Confounded/non-negative price slope (${rawPriceCoef.toFixed(3)}) across ${valid.length} paired uncensored observations (likely peak-date endogeneity). Using conservative assumption ${CONSERVATIVE_ELASTICITY_FALLBACK}.`,
+      reason: `Confounded/non-negative price slope (${rawPriceCoef.toFixed(3)}) across ${valid.length} paired uncensored observations. Using conservative assumption ${CONSERVATIVE_ELASTICITY_FALLBACK}.`,
     });
   }
 
@@ -197,12 +235,14 @@ export function estimatePriceElasticity(observations: ElasticityObservation[]): 
     bookedCount,
     unbookedCount,
     censoredCount,
+    unknownAvailabilityCount,
+    duplicateSnapshotsDropped,
     propertyCount,
     logPriceStdDev: Number(stdLog.toFixed(4)),
     estimatedPriceCoef: Number(rawPriceCoef.toFixed(3)),
     standardError,
     ciLow: Math.max(-3.5, ciLow),
     ciHigh,
-    reason: `Estimated within-property elasticity ${bounded} (95% CI [${Math.max(-3.5, ciLow)}, ${ciHigh}]) across ${valid.length} uncensored observations (${propertyCount} units).`,
+    reason: `Estimated within-property elasticity ${bounded} (95% CI [${Math.max(-3.5, ciLow)}, ${ciHigh}]) across ${valid.length} uncensored observations (${propertyCount} units, ${duplicateSnapshotsDropped} duplicate snapshots dropped).`,
   };
 }

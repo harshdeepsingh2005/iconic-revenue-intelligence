@@ -110,7 +110,7 @@ export async function runPricingEngine(options?: {
         }),
         getPortfolioAnalytics(organisationId),
         db.systemConfig.findUnique({ where: { key: 'lastBackfillAt' } }),
-        loadActiveMlSuite(),
+        loadActiveMlSuite(organisationId),
         db.eventImpactEstimate.findUnique({ where: { scopeKey: 'portfolio::uk_bank_holiday' } }),
         db.propertyLocationRelevance.findMany({ where: { targetType: 'attraction', property: { organisationId } } }),
       ]);

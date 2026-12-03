@@ -398,11 +398,53 @@ export async function ensureDefaultOrgAndUsers() {
 // Local development fallback sliding-window bucket map (used when UPSTASH_REDIS_REST_URL is not configured)
 const buckets = new Map<string, { count: number; resetAt: number }>();
 
+const MAX_MEMORY_BUCKETS = 2000;
+
+export function pruneRateLimitBuckets(now = Date.now()): number {
+  let removed = 0;
+  for (const [k, v] of buckets.entries()) {
+    if (v.resetAt <= now) {
+      buckets.delete(k);
+      removed++;
+    }
+  }
+  if (buckets.size > MAX_MEMORY_BUCKETS) {
+    const excess = buckets.size - MAX_MEMORY_BUCKETS;
+    const keys = buckets.keys();
+    for (let i = 0; i < excess; i++) {
+      const next = keys.next();
+      if (next.done) break;
+      buckets.delete(next.value);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+export function getRateLimiterHealth() {
+  const redisConfigured = Boolean(
+    process.env.UPSTASH_REDIS_REST_URL?.trim() && process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
+  );
+  return {
+    redisConfigured,
+    mode: redisConfigured
+      ? 'redis_fail_closed_in_prod'
+      : process.env.NODE_ENV === 'production'
+      ? 'memory_unconfigured_prod'
+      : 'memory_dev',
+    memoryBucketCount: buckets.size,
+  };
+}
+
 export function checkRateLimit(key: string, maxRequests = 60, windowMs = 60000): boolean {
   const now = Date.now();
-  const entry = buckets.get(key);
+  const safeKey = key.slice(0, 128);
+  if (buckets.size >= MAX_MEMORY_BUCKETS) {
+    pruneRateLimitBuckets(now);
+  }
+  const entry = buckets.get(safeKey);
   if (!entry || entry.resetAt <= now) {
-    buckets.set(key, { count: 1, resetAt: now + windowMs });
+    buckets.set(safeKey, { count: 1, resetAt: now + windowMs });
     return true;
   }
   if (entry.count >= maxRequests) return false;
@@ -410,22 +452,30 @@ export function checkRateLimit(key: string, maxRequests = 60, windowMs = 60000):
   return true;
 }
 
+export type RateLimitBackend = 'redis' | 'redis_unavailable' | 'memory' | 'memory_fallback';
+
 /**
- * Shared rate limiter using Upstash Redis REST API when configured,
- * with a clearly bounded local in-memory fallback for single-node dev/test.
+ * Shared rate limiter using Upstash Redis REST API when configured.
+ * In production, if Redis is configured and fails/times out/returns malformed data,
+ * fails closed (`allowed: false`, `backend: 'redis_unavailable'`) instead of silently
+ * downgrading to per-process memory.
  */
 export async function checkRateLimitAsync(
   key: string,
   maxRequests = 60,
-  windowMs = 60000
-): Promise<{ allowed: boolean; backend: 'redis' | 'memory' }> {
+  windowMs = 60000,
+  options?: { fetcher?: typeof fetch; failClosedOnRedisOutage?: boolean }
+): Promise<{ allowed: boolean; backend: RateLimitBackend }> {
   const redisUrl = process.env.UPSTASH_REDIS_REST_URL?.trim();
   const redisToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  const safeKey = key.slice(0, 128);
+  const fetcher = options?.fetcher ?? fetch;
+  const failClosed = options?.failClosedOnRedisOutage ?? process.env.NODE_ENV === 'production';
 
   if (redisUrl && redisToken) {
     try {
-      const bucketKey = `rl:${key}:${Math.floor(Date.now() / windowMs)}`;
-      const res = await fetch(`${redisUrl.replace(/\/$/, '')}/pipeline`, {
+      const bucketKey = `rl:${safeKey}:${Math.floor(Date.now() / windowMs)}`;
+      const res = await fetcher(`${redisUrl.replace(/\/$/, '')}/pipeline`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${redisToken}`,
@@ -435,16 +485,26 @@ export async function checkRateLimitAsync(
           ['INCR', bucketKey],
           ['PEXPIRE', bucketKey, windowMs],
         ]),
+        signal: AbortSignal.timeout(2500),
       });
       if (res.ok) {
-        const data = (await res.json()) as Array<{ result?: number }>;
-        const count = Number(data?.[0]?.result ?? 1);
-        return { allowed: count <= maxRequests, backend: 'redis' };
+        const data = (await res.json().catch(() => null)) as Array<{ result?: unknown }> | null;
+        const rawCount = data?.[0]?.result;
+        if (typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 1) {
+          return { allowed: rawCount <= maxRequests, backend: 'redis' };
+        }
       }
+      if (failClosed) {
+        return { allowed: false, backend: 'redis_unavailable' };
+      }
+      return { allowed: checkRateLimit(safeKey, maxRequests, windowMs), backend: 'memory_fallback' };
     } catch {
-      // Fail over to in-memory limiter if Redis transport blips
+      if (failClosed) {
+        return { allowed: false, backend: 'redis_unavailable' };
+      }
+      return { allowed: checkRateLimit(safeKey, maxRequests, windowMs), backend: 'memory_fallback' };
     }
   }
 
-  return { allowed: checkRateLimit(key, maxRequests, windowMs), backend: 'memory' };
+  return { allowed: checkRateLimit(safeKey, maxRequests, windowMs), backend: 'memory' };
 }

@@ -9,25 +9,36 @@ function toDateStr(d: Date): string {
  * from canonical PMS data, historical occupancy/lead-time/cancellation stats, and Live Demand links.
  * Explicitly tracks `missingFieldsJson` and `dataQualityStatus`.
  */
-export async function buildPropertyDateFeatures(options?: {
+export async function buildPropertyDateFeatures(options: {
+  organisationId: string;
   propertyId?: string;
   horizonDays?: number;
   asOfDate?: Date;
 }): Promise<{ createdOrUpdated: number; missingCoordsCount: number }> {
-  const asOf = options?.asOfDate ?? new Date();
+  const organisationId = options.organisationId?.trim();
+  if (!organisationId) {
+    throw new Error('buildPropertyDateFeatures requires a non-empty organisationId.');
+  }
+  const asOf = options.asOfDate ?? new Date();
   const asOfMs = asOf.getTime();
   const pace7CutoffMs = asOfMs - 7 * 86400000;
   const pace14CutoffMs = asOfMs - 14 * 86400000;
-  const horizonDays = Math.min(90, Math.max(1, options?.horizonDays ?? 30));
+  const horizonDays = Math.min(90, Math.max(1, options.horizonDays ?? 30));
   const horizonEnd = new Date(asOfMs + horizonDays * 86400000);
 
   const [properties, reservations, blockedDates, snapshots, holidays, events, links] =
     await Promise.all([
       db.property.findMany({
-        where: options?.propertyId ? { id: options.propertyId } : { status: 'Active' },
+        where: {
+          organisationId,
+          ...(options.propertyId ? { id: options.propertyId } : { status: 'Active' }),
+        },
       }),
       db.reservation.findMany({
-        where: options?.propertyId ? { propertyId: options.propertyId } : undefined,
+        where: {
+          property: { organisationId },
+          ...(options.propertyId ? { propertyId: options.propertyId } : {}),
+        },
         select: {
           propertyId: true,
           status: true,
@@ -40,17 +51,26 @@ export async function buildPropertyDateFeatures(options?: {
         },
       }),
       db.blockedDate.findMany({
-        where: options?.propertyId ? { propertyId: options.propertyId } : undefined,
+        where: {
+          property: { organisationId },
+          ...(options.propertyId ? { propertyId: options.propertyId } : {}),
+        },
       }),
       db.dailyRateSnapshot.findMany({
         where: {
           stayDate: { gte: toDateStr(asOf), lte: toDateStr(horizonEnd) },
-          ...(options?.propertyId ? { propertyId: options.propertyId } : {}),
+          property: { organisationId },
+          ...(options.propertyId ? { propertyId: options.propertyId } : {}),
         },
       }),
       db.ukBankHoliday.findMany(),
       db.localEvent.findMany(),
-      db.propertyLocationRelevance.findMany(),
+      db.propertyLocationRelevance.findMany({
+        where: {
+          property: { organisationId },
+          ...(options.propertyId ? { propertyId: options.propertyId } : {}),
+        },
+      }),
     ]);
 
   const holidaySet = new Set(holidays.map((h) => h.date));

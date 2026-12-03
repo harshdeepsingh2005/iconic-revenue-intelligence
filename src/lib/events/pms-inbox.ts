@@ -2,6 +2,7 @@ import { db } from '@/lib/db';
 import { buildPropertyDateFeatures } from '@/lib/demand/features';
 
 export interface PmsDomainEventInput {
+  organisationId?: string;
   eventId: string;
   eventType: string;
   propertyIds?: string[];
@@ -20,8 +21,18 @@ export async function enqueuePmsDomainEvent(input: PmsDomainEventInput) {
     return { inboxItem: existing, deduplicated: true };
   }
 
+  let resolvedOrgId = input.organisationId?.trim();
+  if (!resolvedOrgId && input.propertyIds && input.propertyIds.length > 0) {
+    const prop = await db.property.findUnique({
+      where: { id: input.propertyIds[0] },
+      select: { organisationId: true },
+    });
+    resolvedOrgId = prop?.organisationId;
+  }
+
   const inboxItem = await db.pmsDomainEventInbox.create({
     data: {
+      organisationId: resolvedOrgId || 'org_iconic_spaces',
       eventId: input.eventId,
       eventType: input.eventType,
       propertyIdsJson: JSON.stringify(input.propertyIds || []),
@@ -38,10 +49,11 @@ export async function enqueuePmsDomainEvent(input: PmsDomainEventInput) {
  * Processes pending/retryable inbox events with bounded exponential backoff
  * and dead-letter transition after 3 failed attempts.
  */
-export async function processPendingPmsEvents(limit = 25) {
+export async function processPendingPmsEvents(limit = 25, organisationId?: string) {
   const now = new Date();
   const candidates = await db.pmsDomainEventInbox.findMany({
     where: {
+      ...(organisationId ? { organisationId } : {}),
       status: { in: ['Pending', 'Failed'] },
       OR: [{ nextRetryAt: null }, { nextRetryAt: { lte: now } }],
     },
@@ -63,9 +75,17 @@ export async function processPendingPmsEvents(limit = 25) {
 
       if (propertyIds.length > 0) {
         for (const propId of propertyIds) {
-          const exists = await db.property.findUnique({ where: { id: propId }, select: { id: true } });
+          const exists = await db.property.findFirst({
+            where: { id: propId, organisationId: item.organisationId },
+            select: { id: true, organisationId: true },
+          });
           if (exists) {
-            await buildPropertyDateFeatures({ propertyId: propId, horizonDays: 30, asOfDate: now });
+            await buildPropertyDateFeatures({
+              organisationId: exists.organisationId,
+              propertyId: propId,
+              horizonDays: 30,
+              asOfDate: now,
+            });
           }
         }
       }

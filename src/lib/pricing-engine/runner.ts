@@ -109,11 +109,40 @@ export async function runPricingEngine(options?: {
           select: { propertyId: true, startDate: true, endDate: true },
         }),
         getPortfolioAnalytics(organisationId),
-        db.systemConfig.findUnique({ where: { key: 'lastBackfillAt' } }),
+        db.systemConfig.findFirst({
+          where: {
+            key: {
+              in:
+                organisationId === 'org_iconic_spaces'
+                  ? [`lastBackfillAt:${organisationId}`, 'lastBackfillAt']
+                  : [`lastBackfillAt:${organisationId}`],
+            },
+          },
+          orderBy: { updatedAt: 'desc' },
+        }),
         loadActiveMlSuite(organisationId),
-        db.eventImpactEstimate.findUnique({ where: { scopeKey: 'portfolio::uk_bank_holiday' } }),
+        db.eventImpactEstimate.findUnique({
+          where: {
+            scopeKey:
+              organisationId === 'org_iconic_spaces'
+                ? 'portfolio::uk_bank_holiday'
+                : `${organisationId}::uk_bank_holiday`,
+          },
+        }),
         db.propertyLocationRelevance.findMany({ where: { targetType: 'attraction', property: { organisationId } } }),
       ]);
+
+    const existingProtectedRecs = await db.pricingRecommendation.findMany({
+      where: {
+        propertyId: { in: properties.map((p) => p.id) },
+        stayDate: { gte: todayStr, lte: toDateStr(horizonEnd) },
+        lifecycleState: { in: ['EditedAndApproved', 'Approved', 'Queued', 'Submitted', 'Accepted', 'Verified'] },
+      },
+      select: { propertyId: true, stayDate: true, lifecycleState: true },
+    });
+    const protectedRecSet = new Set(
+      existingProtectedRecs.map((r) => `${r.propertyId}::${r.stayDate}`)
+    );
 
     const attractionScoreMap = new Map<string, number>();
     for (const l of relLinks) {
@@ -161,6 +190,9 @@ export async function runPricingEngine(options?: {
       for (let i = 0; i < horizonDays; i++) {
         const stayDt = new Date(now.getTime() + i * 86400000);
         const stayDate = toDateStr(stayDt);
+        if (protectedRecSet.has(`${property.id}::${stayDate}`)) {
+          continue; // Never silently overwrite manual overrides, approved, or published recommendations
+        }
         const isOccupiedOrBlocked = occDates?.has(stayDate) ?? false;
         const currentKnownRate = knownRateMap.get(`${property.id}::${stayDate}`) ?? null;
 
@@ -314,10 +346,11 @@ export async function runPricingEngine(options?: {
 
     await db.auditEvent.create({
       data: {
+        organisationId,
         actor,
         action: 'PRICING_RUN_COMPLETED',
         scopeType: options?.propertyId ? 'Property' : 'Portfolio',
-        scopeId: options?.propertyId || 'org_iconic_spaces',
+        scopeId: options?.propertyId || organisationId,
         correlationId: run.id,
         details: JSON.stringify({
           horizonDays,

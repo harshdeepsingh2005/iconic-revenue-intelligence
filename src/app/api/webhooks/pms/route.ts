@@ -34,22 +34,31 @@ export async function POST(req: NextRequest) {
       payload: payload as Record<string, unknown>,
     });
 
+    const orgId = enqueued.inboxItem.organisationId;
     if (!enqueued.deduplicated) {
-      await processPendingPmsEvents(10);
+      await processPendingPmsEvents(1, orgId, enqueued.inboxItem.id);
     }
 
     await db.systemConfig.upsert({
-      where: { key: 'lastPmsWebhookAt' },
-      create: { key: 'lastPmsWebhookAt', value: new Date().toISOString() },
+      where: { key: `lastPmsWebhookAt:${orgId}` },
+      create: { key: `lastPmsWebhookAt:${orgId}`, value: new Date().toISOString() },
       update: { value: new Date().toISOString() },
     });
+    if (orgId === 'org_iconic_spaces') {
+      await db.systemConfig.upsert({
+        where: { key: 'lastPmsWebhookAt' },
+        create: { key: 'lastPmsWebhookAt', value: new Date().toISOString() },
+        update: { value: new Date().toISOString() },
+      });
+    }
 
     await db.auditEvent.create({
       data: {
+        organisationId: orgId,
         actor: 'pms:webhook',
         action: `PMS_WEBHOOK_${(payload.event || 'unknown').toUpperCase()}`,
         scopeType: 'PMS',
-        scopeId: (payload.propertyIds || []).join(',') || 'portfolio',
+        scopeId: (payload.propertyIds || []).join(',') || orgId,
         correlationId: eventId,
         details: `${enqueued.deduplicated ? '[DEDUPLICATED] ' : ''}${rawBody.slice(0, 450)}`,
       },
@@ -68,4 +77,3 @@ export async function POST(req: NextRequest) {
     );
   }
 }
-

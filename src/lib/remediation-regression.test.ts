@@ -1,4 +1,5 @@
 import { describe, it, expect, afterAll } from 'vitest';
+import crypto from 'crypto';
 import { NextRequest } from 'next/server';
 import { db } from './db';
 import {
@@ -18,7 +19,11 @@ import { recomputePropertyLocationRelevance } from './demand/live-demand';
 import { buildPropertyDateFeatures } from './demand/features';
 import { syncExternalCompetitorMarketProvider } from './providers/adapters';
 import { publishRecommendationsViaPms } from './publishing/service';
+import { enqueuePmsDomainEvent, replayPmsEvent } from './events/pms-inbox';
+import { runPricingEngine } from './pricing-engine/runner';
 import { POST as actionRoutePost } from '@/app/api/recommendations/action/route';
+import { POST as pmsWebhookPost } from '@/app/api/webhooks/pms/route';
+import { GET as healthGet } from '@/app/api/health/route';
 
 const ORG_A = 'org_reg_a';
 const ORG_B = 'org_reg_b';
@@ -29,10 +34,13 @@ const REC_B = 'rec_reg_b';
 const USER_A = 'usr_reg_a';
 
 afterAll(async () => {
+  await db.pmsDomainEventInbox.deleteMany({
+    where: { organisationId: { in: [ORG_A, ORG_B] } },
+  });
+  await db.pricingRecommendation.deleteMany({ where: { propertyId: { in: [PROP_A, PROP_B] } } });
+  await db.pricingRun.deleteMany({ where: { organisationId: { in: [ORG_A, ORG_B] } } });
   await db.propertyDateFeature.deleteMany({ where: { propertyId: { in: [PROP_A, PROP_B] } } });
   await db.propertyLocationRelevance.deleteMany({ where: { propertyId: { in: [PROP_A, PROP_B] } } });
-  await db.pricingRecommendation.deleteMany({ where: { id: REC_B } });
-  await db.pricingRun.deleteMany({ where: { id: RUN_B } });
   await db.pricingPolicyConfig.deleteMany({ where: { propertyId: { in: [PROP_A, PROP_B] } } });
   await db.property.deleteMany({ where: { id: { in: [PROP_A, PROP_B] } } });
   await db.modelVersion.deleteMany({ where: { organisationId: { in: [ORG_A, ORG_B] } } });
@@ -445,5 +453,123 @@ describe('P0/P1 — Elasticity Deduplication/Unknown Availability, Rate Limiter,
         organisationId: ORG_B,
       })
     ).rejects.toThrow(/Organisation-level automatic channel publishing is disabled/);
+  });
+
+  it('isolates PMS replay to ONLY the target event & organisation and verifies webhook signatures + deduplication', async () => {
+    const targetEvt = await enqueuePmsDomainEvent({
+      organisationId: ORG_A,
+      eventId: `evt_replay_target_${Date.now()}`,
+      eventType: 'reservation.updated',
+      propertyIds: [PROP_A],
+      payload: { test: true },
+    });
+    const unrelatedEvt = await enqueuePmsDomainEvent({
+      organisationId: ORG_A,
+      eventId: `evt_unrelated_pending_${Date.now()}`,
+      eventType: 'reservation.updated',
+      propertyIds: [PROP_A],
+      payload: { test: true },
+    });
+
+    // Cross-org replay must fail
+    await expect(replayPmsEvent(targetEvt.inboxItem.id, ORG_B)).rejects.toThrow();
+
+    // Replaying targetEvt processes ONLY targetEvt (scanned: 1); unrelatedEvt stays Pending
+    const replayRes = await replayPmsEvent(targetEvt.inboxItem.id, ORG_A);
+    expect(replayRes.result.scanned).toBe(1);
+    expect(replayRes.result.processed).toBe(1);
+
+    const unrelatedAfter = await db.pmsDomainEventInbox.findUnique({
+      where: { id: unrelatedEvt.inboxItem.id },
+    });
+    expect(unrelatedAfter?.status).toBe('Pending');
+
+    // PMS webhook signature verification + deduplication
+    const origWebhookSecret = process.env.PMS_WEBHOOK_SECRET;
+    process.env.PMS_WEBHOOK_SECRET = 'test_webhook_hmac_secret_123';
+    const bodyStr = JSON.stringify({
+      eventId: `wh_evt_${Date.now()}`,
+      event: 'rates.updated',
+      propertyIds: [PROP_A],
+    });
+    const badReq = new NextRequest('http://localhost:3002/api/webhooks/pms', {
+      method: 'POST',
+      body: bodyStr,
+      headers: { 'x-pms-signature': 'invalid_sig' },
+    });
+    const badRes = await pmsWebhookPost(badReq);
+    expect(badRes.status).toBe(401);
+
+    const validSig = crypto
+      .createHmac('sha256', process.env.PMS_WEBHOOK_SECRET)
+      .update(bodyStr)
+      .digest('hex');
+
+    const okRes1 = await pmsWebhookPost(
+      new NextRequest('http://localhost:3002/api/webhooks/pms', {
+        method: 'POST',
+        body: bodyStr,
+        headers: { 'x-pms-signature': validSig },
+      })
+    );
+    expect(okRes1.status).toBe(200);
+    const okJson1 = (await okRes1.json()) as { deduplicated?: boolean };
+    expect(okJson1.deduplicated).toBe(false);
+
+    const okRes2 = await pmsWebhookPost(
+      new NextRequest('http://localhost:3002/api/webhooks/pms', {
+        method: 'POST',
+        body: bodyStr,
+        headers: { 'x-pms-signature': validSig },
+      })
+    );
+    const okJson2 = (await okRes2.json()) as { deduplicated?: boolean };
+    expect(okJson2.deduplicated).toBe(true);
+
+    if (origWebhookSecret !== undefined) process.env.PMS_WEBHOOK_SECRET = origWebhookSecret;
+    else delete process.env.PMS_WEBHOOK_SECRET;
+  });
+
+  it('preserves manually edited/approved recommendations during pricing re-runs and exposes /api/health', async () => {
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const preRun = await db.pricingRun.create({
+      data: { organisationId: ORG_A, ruleSetVersion: 'v1', horizonDays: 3 },
+    });
+    const editedRec = await db.pricingRecommendation.upsert({
+      where: { propertyId_stayDate: { propertyId: PROP_A, stayDate: todayStr } },
+      create: {
+        runId: preRun.id,
+        propertyId: PROP_A,
+        stayDate: todayStr,
+        baseRate: 120,
+        calculatedRate: 130,
+        recommendedRate: 130,
+        approvedRate: 299,
+        approvedBy: 'admin@orga.test',
+        explanation: 'Manual override test',
+        lifecycleState: 'EditedAndApproved',
+      },
+      update: {
+        approvedRate: 299,
+        lifecycleState: 'EditedAndApproved',
+      },
+    });
+
+    await runPricingEngine({
+      organisationId: ORG_A,
+      propertyId: PROP_A,
+      horizonDays: 3,
+      actor: 'admin@orga.test',
+    });
+
+    const afterRec = await db.pricingRecommendation.findUnique({ where: { id: editedRec.id } });
+    expect(afterRec?.lifecycleState).toBe('EditedAndApproved');
+    expect(afterRec?.approvedRate).toBe(299);
+
+    const healthRes = await healthGet();
+    expect(healthRes.status).toBe(200);
+    const healthJson = (await healthRes.json()) as { status?: string; db?: string };
+    expect(healthJson.status).toBe('ok');
+    expect(healthJson.db).toBe('connected');
   });
 });

@@ -1,0 +1,8 @@
+# Known Limitations & Unconfigured Dependencies
+
+1. **Live PMS Bridge Credentials Not Present Locally:** `PMS_BASE_URL`, `PMS_API_SECRET`, and `PMS_WEBHOOK_SECRET` are not configured in the development environment. Publishing and webhook flows are verified against unit/integration tests and mocked PMS responses; live Beds24/Iconic PMS round-trip reconciliation requires client credentials.
+2. **External Competitor Market Feed Not Connected:** `MARKET_DATA_API_KEY` and `MARKET_DATA_API_URL` are unconfigured, so `CompetitorMarketFeed` displays `Disconnected`. Internal 23-property peer benchmarks are shown separately and never substituted as external competitor rates.
+3. **Live Event Discovery & Weather:** `TICKETMASTER_API_KEY` and `OPEN_METEO_ENABLED` are not active locally; 24 UK Bank Holiday dates and curated Cardiff/London venues provide static/empirical baseline coverage.
+4. **Price Elasticity Evidence:** On the historical `smoobu_export_2_years` dataset, observational offered rates exhibit peak-date endogeneity (confounded positive raw slope). The system explicitly flags **Insufficient evidence for reliable elasticity optimisation**, uses the conservative `-0.65` fallback assumption, and caps optimiser search to `±8%`.
+5. **Distributed Rate Limiting:** Upstash Redis REST credentials (`UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`) must be configured in production; if configured and unreachable, production rate limiting fails closed.
+6. **Password Reset Email Delivery:** Self-service email password reset is not implemented; administrators manage user activation/deactivation and account provisioning.

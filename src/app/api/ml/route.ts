@@ -167,7 +167,7 @@ export async function POST(req: NextRequest) {
         if (!existingInbox) {
           return NextResponse.json({ success: false, error: 'Inbox event not found for your organisation' }, { status: 404 });
         }
-        const replayRes = await replayPmsEvent(body.inboxId);
+        const replayRes = await replayPmsEvent(body.inboxId, orgId);
         return NextResponse.json({ success: true, data: replayRes });
       }
       case 'toggle_model_status': {

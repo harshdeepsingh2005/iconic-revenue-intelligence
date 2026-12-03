@@ -625,6 +625,11 @@ export function PriceElasticityAndPropertyForecastSection() {
       status: string;
       elasticity: number;
       fallbackUsed: boolean;
+      isFallbackAssumption?: boolean;
+      usableForOptimisation?: boolean;
+      ciLow?: number;
+      ciHigh?: number;
+      dataQuality?: string;
       sampleCount: number;
       reason: string;
     };
@@ -658,15 +663,25 @@ export function PriceElasticityAndPropertyForecastSection() {
         >
           <div className="space-y-1">
             <div className="font-bold flex items-center gap-2" style={{ color: el.fallbackUsed ? 'var(--warning)' : 'var(--primary)' }}>
-              <span>Price Elasticity Estimator ({el.sampleCount.toLocaleString()} paired offered-rate observations)</span>
+              <span>Price Elasticity Estimator ({el.sampleCount.toLocaleString()} deduplicated paired exposures)</span>
               <StatusBadge state={el.fallbackUsed ? 'Weak' : 'Verified'} />
             </div>
+            {el.fallbackUsed && (
+              <p className="font-semibold" style={{ color: 'var(--warning)' }}>
+                Insufficient evidence for reliable elasticity optimisation. Optimiser constrained to conservative ±8% band.
+              </p>
+            )}
             <p style={{ color: el.fallbackUsed ? 'var(--warning)' : 'var(--on-surface-variant)' }}>
               {el.reason}
+              {el.ciLow !== undefined && el.ciHigh !== undefined && !el.fallbackUsed
+                ? ` · 95% CI [${el.ciLow}, ${el.ciHigh}] · Quality: ${el.dataQuality || 'Moderate'}`
+                : ''}
             </p>
           </div>
           <div className="text-right tnum">
-            <div className="text-[10px] uppercase font-bold" style={{ color: 'var(--outline)' }}>Active Elasticity</div>
+            <div className="text-[10px] uppercase font-bold" style={{ color: 'var(--outline)' }}>
+              {el.fallbackUsed ? 'Fallback Assumption' : 'Estimated Elasticity'}
+            </div>
             <div className="text-xl font-bold" style={{ color: 'var(--primary)' }}>{el.elasticity}</div>
           </div>
         </div>

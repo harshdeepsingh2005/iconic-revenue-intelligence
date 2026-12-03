@@ -1179,7 +1179,7 @@ export function RevenueDashboard() {
                   <button
                     key={id}
                     onClick={() => setCmdTab(id)}
-                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap !h-auto"
                     style={{
                       backgroundColor: cmdTab === id ? 'var(--secondary-container)' : 'var(--surface-container-lowest)',
                       borderColor: cmdTab === id ? 'var(--secondary-container)' : 'var(--card-border)',
@@ -1533,7 +1533,7 @@ export function RevenueDashboard() {
                   <button
                     key={id}
                     onClick={() => setMarketTab(id)}
-                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap !h-auto"
                     style={{
                       backgroundColor: marketTab === id ? 'var(--secondary-container)' : 'var(--surface-container-lowest)',
                       borderColor: marketTab === id ? 'var(--secondary-container)' : 'var(--card-border)',
@@ -1573,7 +1573,7 @@ export function RevenueDashboard() {
                   <button
                     key={id}
                     onClick={() => setMlTab(id)}
-                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap !h-auto"
                     style={{
                       backgroundColor: mlTab === id ? 'var(--secondary-container)' : 'var(--surface-container-lowest)',
                       borderColor: mlTab === id ? 'var(--secondary-container)' : 'var(--card-border)',
@@ -1617,7 +1617,7 @@ export function RevenueDashboard() {
                   <button
                     key={id}
                     onClick={() => setAutoTab(id)}
-                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap !h-auto"
                     style={{
                       backgroundColor: autoTab === id ? 'var(--secondary-container)' : 'var(--surface-container-lowest)',
                       borderColor: autoTab === id ? 'var(--secondary-container)' : 'var(--card-border)',
@@ -1676,7 +1676,7 @@ export function RevenueDashboard() {
                   <button
                     key={id}
                     onClick={() => setGovTab(id)}
-                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border"
+                    className="px-3.5 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap !h-auto"
                     style={{
                       backgroundColor: govTab === id ? 'var(--secondary-container)' : 'var(--surface-container-lowest)',
                       borderColor: govTab === id ? 'var(--secondary-container)' : 'var(--card-border)',

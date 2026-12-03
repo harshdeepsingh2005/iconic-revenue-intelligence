@@ -49,16 +49,21 @@ export async function enqueuePmsDomainEvent(input: PmsDomainEventInput) {
  * Processes pending/retryable inbox events with bounded exponential backoff
  * and dead-letter transition after 3 failed attempts.
  */
-export async function processPendingPmsEvents(limit = 25, organisationId?: string) {
+export async function processPendingPmsEvents(
+  limit = 25,
+  organisationId?: string,
+  onlyId?: string
+) {
   const now = new Date();
   const candidates = await db.pmsDomainEventInbox.findMany({
     where: {
+      ...(onlyId ? { id: onlyId } : {}),
       ...(organisationId ? { organisationId } : {}),
       status: { in: ['Pending', 'Failed'] },
       OR: [{ nextRetryAt: null }, { nextRetryAt: { lte: now } }],
     },
     orderBy: { receivedAt: 'asc' },
-    take: limit,
+    take: onlyId ? 1 : limit,
   });
 
   let processed = 0;
@@ -121,12 +126,18 @@ export async function processPendingPmsEvents(limit = 25, organisationId?: strin
   return { scanned: candidates.length, processed, failed, deadLettered };
 }
 
-export async function replayPmsEvent(id: string) {
+export async function replayPmsEvent(id: string, organisationId?: string) {
+  const existing = await db.pmsDomainEventInbox.findFirst({
+    where: { id, ...(organisationId ? { organisationId } : {}) },
+  });
+  if (!existing) {
+    throw new Error('PMS inbox event not found for your organisation.');
+  }
   const updated = await db.pmsDomainEventInbox.update({
-    where: { id },
+    where: { id: existing.id },
     data: { status: 'Pending', nextRetryAt: null, lastError: null },
   });
-  const result = await processPendingPmsEvents(5);
+  const result = await processPendingPmsEvents(1, existing.organisationId, existing.id);
   return { replayedId: updated.id, result };
 }
 

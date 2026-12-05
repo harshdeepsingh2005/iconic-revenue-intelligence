@@ -178,6 +178,121 @@ export async function rejectRecommendation(
   return updated;
 }
 
+export type BulkAdjustMode = 'fixed' | 'pct_delta' | 'gbp_delta';
+
+/**
+ * Applies a uniform fixed rate, percentage adjustment, or GBP delta across multiple
+ * recommendations while enforcing each property's [minFloorRate, maxCeilingRate] bounds.
+ */
+export async function bulkEditAndApproveRecommendations(
+  ids: string[],
+  mode: BulkAdjustMode,
+  value: number,
+  actor: string,
+  reason?: string,
+  organisationId = 'org_iconic_spaces'
+) {
+  if (ids.length === 0) return { updated: 0 };
+  const recs = await db.pricingRecommendation.findMany({
+    where: { id: { in: ids }, property: { organisationId } },
+    include: { property: { include: { policy: true } } },
+  });
+  if (recs.length === 0) {
+    throw new Error('No matching recommendations found for your organisation.');
+  }
+
+  const planned = recs.map((rec) => {
+    const base = rec.approvedRate ?? rec.recommendedRate;
+    const rawRate =
+      mode === 'fixed'
+        ? value
+        : mode === 'pct_delta'
+        ? base * (1 + value / 100)
+        : base + value;
+    const nextRate = Math.round(rawRate);
+    const floor = rec.property.policy?.minFloorRate ?? 25;
+    const ceiling = rec.property.policy?.maxCeilingRate ?? 5000;
+    if (!Number.isFinite(nextRate) || nextRate < floor || nextRate > ceiling) {
+      throw new Error(
+        `Bulk rate £${nextRate} for ${rec.stayDate} violates policy bounds [£${floor}, £${ceiling}].`
+      );
+    }
+    return { rec, base, nextRate };
+  });
+
+  const now = new Date();
+  let updated = 0;
+  for (const { rec, base, nextRate } of planned) {
+    await db.pricingRecommendation.update({
+      where: { id: rec.id },
+      data: {
+        lifecycleState: 'EditedAndApproved',
+        approvedRate: nextRate,
+        approvedBy: actor,
+        approvedAt: now,
+        rejectionReason: reason || null,
+      },
+    });
+    await db.auditEvent.create({
+      data: {
+        organisationId,
+        actor,
+        action: 'RECOMMENDATION_EDITED_AND_APPROVED',
+        scopeType: 'Recommendation',
+        scopeId: rec.id,
+        previousValue: `Rate £${base}`,
+        newValue: `EditedAndApproved £${nextRate}`,
+        details: reason || `Bulk ${mode} (${value})`,
+      },
+    });
+    updated++;
+  }
+  return { updated };
+}
+
+/**
+ * Rejects multiple recommendations in one operation with an audit trail per night.
+ */
+export async function bulkRejectRecommendations(
+  ids: string[],
+  actor: string,
+  reason: string,
+  organisationId = 'org_iconic_spaces'
+) {
+  if (ids.length === 0) return { updated: 0 };
+  const recs = await db.pricingRecommendation.findMany({
+    where: { id: { in: ids }, property: { organisationId } },
+  });
+  if (recs.length === 0) {
+    throw new Error('No matching recommendations found for your organisation.');
+  }
+
+  let updated = 0;
+  for (const rec of recs) {
+    await db.pricingRecommendation.update({
+      where: { id: rec.id },
+      data: {
+        lifecycleState: 'Rejected',
+        rejectionReason: reason || 'Rejected in bulk review',
+      },
+    });
+    await db.auditEvent.create({
+      data: {
+        organisationId,
+        actor,
+        action: 'RECOMMENDATION_REJECTED',
+        scopeType: 'Recommendation',
+        scopeId: rec.id,
+        previousValue: rec.lifecycleState,
+        newValue: 'Rejected',
+        details: reason || 'Bulk reject',
+      },
+    });
+    updated++;
+  }
+  return { updated };
+}
+
 /**
  * Dispatches Approved / EditedAndApproved recommendations back through Iconic PMS.
  * Enforces org + property auto-publish authorization, idempotency, read-back verification, and tenant isolation.

@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { authorizeActiveRequest, checkRateLimitAsync, getClientIp } from '@/lib/auth/session';
 import {
   approveRecommendations,
+  bulkEditAndApproveRecommendations,
+  bulkRejectRecommendations,
   editAndApproveRecommendation,
   publishRecommendationsViaPms,
   rejectRecommendation,
@@ -23,9 +25,23 @@ const ActionSchema = z.discriminatedUnion('action', [
     actor: z.string().min(1).optional(),
   }),
   z.object({
+    action: z.literal('bulk_edit_approve'),
+    ids: z.array(z.string().min(1)).min(1),
+    mode: z.enum(['fixed', 'pct_delta', 'gbp_delta']),
+    value: z.number().finite(),
+    reason: z.string().max(240).optional(),
+    actor: z.string().min(1).optional(),
+  }),
+  z.object({
     action: z.literal('reject'),
     id: z.string().min(1),
     reason: z.string().max(240).default('Rejected during manual review'),
+    actor: z.string().min(1).optional(),
+  }),
+  z.object({
+    action: z.literal('bulk_reject'),
+    ids: z.array(z.string().min(1)).min(1),
+    reason: z.string().max(240).default('Rejected during bulk calendar review'),
     actor: z.string().min(1).optional(),
   }),
   z.object({
@@ -61,7 +77,7 @@ export async function POST(req: NextRequest) {
     const requiredPerm =
       input.action === 'publish' || input.action === 'rollback'
         ? 'publish_to_pms'
-        : input.action === 'edit_approve'
+        : input.action === 'edit_approve' || input.action === 'bulk_edit_approve'
         ? 'edit_rates'
         : 'approve_recommendations';
 
@@ -84,8 +100,23 @@ export async function POST(req: NextRequest) {
       const res = await editAndApproveRecommendation(input.id, input.rate, actor, input.reason, orgId);
       return NextResponse.json({ success: true, data: res });
     }
+    if (input.action === 'bulk_edit_approve') {
+      const res = await bulkEditAndApproveRecommendations(
+        input.ids,
+        input.mode,
+        input.value,
+        actor,
+        input.reason,
+        orgId
+      );
+      return NextResponse.json({ success: true, data: res });
+    }
     if (input.action === 'reject') {
       const res = await rejectRecommendation(input.id, actor, input.reason, orgId);
+      return NextResponse.json({ success: true, data: res });
+    }
+    if (input.action === 'bulk_reject') {
+      const res = await bulkRejectRecommendations(input.ids, actor, input.reason, orgId);
       return NextResponse.json({ success: true, data: res });
     }
     if (input.action === 'publish') {

@@ -232,7 +232,7 @@ const NAV_GROUPS: Array<{
 export function RevenueDashboard() {
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [activeNav, setActiveNav] = useState<NavId>('overview');
-  const [cmdTab, setCmdTab] = useState<'calendar' | 'queue'>('queue');
+  const [cmdTab, setCmdTab] = useState<'calendar' | 'queue'>('calendar');
   const [marketTab, setMarketTab] = useState<'demand' | 'competitors'>('demand');
   const [mlTab, setMlTab] = useState<'forecasts' | 'models' | 'reports'>('forecasts');
   const [autoTab, setAutoTab] = useState<'rules' | 'integrations' | 'publishing'>('rules');
@@ -1060,8 +1060,8 @@ export function RevenueDashboard() {
               <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
-                    ['queue', 'Nightly Queue & Factor Breakdown'],
                     ['calendar', 'Interactive 28-Day Yield Calendar'],
+                    ['queue', 'Nightly Queue & Factor Breakdown'],
                   ] as const
                 ).map(([id, label]) => (
                   <button
@@ -1092,8 +1092,20 @@ export function RevenueDashboard() {
                   onEditApprove={(id, rate, reason) =>
                     void handleAction({ action: 'edit_approve', id, rate, reason }, `Edited & approved £${rate}.`)
                   }
+                  onBulkEditApprove={(ids, mode, value, reason) =>
+                    void handleAction(
+                      { action: 'bulk_edit_approve', ids, mode, value, reason },
+                      `Updated & approved ${ids.length} nights.`
+                    )
+                  }
                   onReject={(id, reason) =>
                     void handleAction({ action: 'reject', id, reason }, 'Rejected recommendation.')
+                  }
+                  onBulkReject={(ids, reason) =>
+                    void handleAction(
+                      { action: 'bulk_reject', ids, reason },
+                      `Rejected ${ids.length} recommendations.`
+                    )
                   }
                   onPushApproved={(ids) =>
                     void handleAction(

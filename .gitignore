@@ -8,3 +8,6 @@ tsconfig.tsbuildinfo
 smoobu_export_2_years/
 .DS_Store
 
+
+.open-next/
+.wrangler/

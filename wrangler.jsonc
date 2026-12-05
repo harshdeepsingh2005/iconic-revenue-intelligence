@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "iconic-revenue-intelligence",
+  "main": ".open-next/worker.js",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "revenue-db",
+      "database_id": "dfec10ba-bead-4312-a24d-76b96953b451"
+    }
+  ],
+  "routes": [
+    {
+      "pattern": "pricing.iconicspaces.co",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "NEXT_PUBLIC_APP_URL": "https://pricing.iconicspaces.co",
+    "PMS_BASE_URL": "https://pms.iconicspaces.co",
+    "ENFORCE_AUTH": "true",
+    "TRUST_PROXY": "true"
+  }
+}

@@ -23,6 +23,8 @@ export async function GET(req: NextRequest) {
       auditEvents,
       propertiesWithPolicy,
       holidays,
+      latestForecast,
+      modelCounts,
     ] = await Promise.all([
       getPortfolioAnalytics(orgId),
       isGlobalEmergencyPauseActive(orgId),
@@ -56,11 +58,53 @@ export async function GET(req: NextRequest) {
         orderBy: { name: 'asc' },
       }),
       db.ukBankHoliday.findMany({ orderBy: { date: 'asc' } }),
+      db.forecastRun.findFirst({
+        where: { organisationId: orgId },
+        orderBy: { generatedAt: 'desc' },
+        select: { outputsJson: true, metricsSummaryJson: true, generatedAt: true },
+      }),
+      db.modelVersion.groupBy({
+        by: ['deploymentStatus'],
+        where: { organisationId: orgId },
+        _count: { _all: true },
+      }),
     ]);
 
     const stateCounts: Record<string, number> = {};
     for (const row of recCounts) {
       stateCounts[row.lifecycleState] = row._count._all;
+    }
+
+    const modelStatusCounts: Record<string, number> = {};
+    for (const row of modelCounts) {
+      modelStatusCounts[row.deploymentStatus] = row._count._all;
+    }
+
+    let forecast30d: { expectedRevenue: number; expectedOccPct: number; expectedNights: number } | null = null;
+    let elasticityStatus: string | null = null;
+    if (latestForecast?.outputsJson) {
+      try {
+        const horizons = JSON.parse(latestForecast.outputsJson) as Array<{
+          horizonDays: number;
+          expectedRevenueGbp?: number;
+          predictedOccPct?: number;
+          expectedRoomNights?: number;
+        }>;
+        const h30 = horizons.find((h) => h.horizonDays === 30) || horizons[0];
+        if (h30 && Number.isFinite(h30.expectedRevenueGbp) && Number.isFinite(h30.predictedOccPct)) {
+          forecast30d = {
+            expectedRevenue: h30.expectedRevenueGbp ?? 0,
+            expectedOccPct: h30.predictedOccPct ?? 0,
+            expectedNights: h30.expectedRoomNights ?? 0,
+          };
+        }
+      } catch {}
+    }
+    if (latestForecast?.metricsSummaryJson) {
+      try {
+        const sum = JSON.parse(latestForecast.metricsSummaryJson) as { elasticity?: { status?: string } };
+        elasticityStatus = sum.elasticity?.status ?? null;
+      } catch {}
     }
 
     return NextResponse.json({
@@ -76,6 +120,13 @@ export async function GET(req: NextRequest) {
         jobs,
         auditEvents,
         holidays,
+        mlSummary: {
+          activeModels: modelStatusCounts['Active'] ?? 0,
+          shadowModels: modelStatusCounts['Shadow'] ?? 0,
+          forecast30d,
+          elasticityStatus,
+          lastTrainedAt: latestForecast?.generatedAt ?? null,
+        },
       },
     });
   } catch (err: unknown) {

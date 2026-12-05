@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertOctagon,
-  ArrowUpRight,
   Bell,
   Building2,
   CalendarDays,
@@ -12,7 +11,6 @@ import {
   Cpu,
   Download,
   FileBarChart2,
-  Info,
   LayoutDashboard,
   LineChart,
   Menu,
@@ -27,17 +25,8 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
-import {
-  MiniSparkline,
-  PortfolioDistributionCard,
-  RevenuePacingChart,
-} from './OverviewCharts';
-import {
-  BottomCalendarAndIntelligence,
-  MatrixPropertyRow,
-  PricingOpportunitiesSection,
-  PropertyPerformanceMatrix,
-} from './OverviewSections';
+import { MatrixPropertyRow } from './OverviewSections';
+import { ExecutiveIntelligenceView, ExecutiveMlSummary } from './pages/ExecutiveIntelligenceView';
 import {
   PipelineConfidenceMeter,
   StatusBadge,
@@ -155,8 +144,11 @@ interface OverviewPayload {
     adr: number;
     avgLeadTimeDays: number;
     next30DaysOccupancyPct: number;
-    byChannel: Array<{ channel: string; bookings: number; cancelled: number; revenue: number }>;
-    monthlyTrend: Array<{ month: string; revenue: number; bookings: number; cancelled: number }>;
+    forwardOtbRevpar30d: number;
+    revenueGrowthMomPct: number | null;
+    revenueGrowthLabel: string | null;
+    byChannel: Array<{ channel: string; bookings: number; cancelled: number; revenue: number; nights: number }>;
+    monthlyTrend: Array<{ month: string; revenue: number; bookings: number; cancelled: number; revpar: number }>;
     byProperty: MatrixPropertyRow[];
     byTier: Array<{ tier: string; unitCount: number; adr: number; revenue: number }>;
     byDayOfWeek: Array<{ day: string; bookings: number; revenue: number; adr: number }>;
@@ -202,6 +194,7 @@ interface OverviewPayload {
     createdAt: string;
   }>;
   holidays: Array<{ date: string; title: string }>;
+  mlSummary?: ExecutiveMlSummary;
 }
 
 const formatGbp = (n: number) =>
@@ -469,6 +462,8 @@ export function RevenueDashboard() {
       grossBookedRevenue: ch?.revenue ?? 0,
       activeBookingsCount: ch?.bookings ?? 0,
       cancelledCount: ch?.cancelled ?? 0,
+      soldRoomNights: ch?.nights ?? 0,
+      adr: ch && ch.nights > 0 ? ch.revenue / ch.nights : 0,
     };
   }, [a, headerChannel]);
 
@@ -482,16 +477,6 @@ export function RevenueDashboard() {
       props.reduce((acc, p) => acc + (p.policy?.maxCeilingRate ?? p.baseRate * 2.5), 0) / props.length;
     return { avgBase, minFloor, maxCeiling };
   }, [overview]);
-
-  const revSparkValues = useMemo(
-    () => (a?.monthlyTrend.slice(-10).map((m) => m.revenue) || [10, 20]),
-    [a]
-  );
-  const adrSparkValues = useMemo(
-    () =>
-      a?.monthlyTrend.slice(-10).map((m) => (m.bookings > 0 ? m.revenue / m.bookings : 0)) || [10, 20],
-    [a]
-  );
 
   const activeNavLabel =
     NAV_GROUPS.flatMap((g) => g.items).find((i) => i.id === activeNav)?.label || 'Overview';
@@ -965,270 +950,52 @@ export function RevenueDashboard() {
           )}
 
           {/* ===================== OVERVIEW ===================== */}
-          {activeNav === 'overview' && a && channelFilteredAnalytics && (
-            <div className="space-y-6">
-              {/* 4 KPI Cards */}
-              <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-                {/* KPI 1 */}
-                <div
-                  className="rounded-xl p-4 border flex flex-col justify-between"
-                  style={{
-                    backgroundColor: 'var(--surface-container-lowest)',
-                    borderColor: 'var(--card-border)',
-                    boxShadow: 'var(--card-shadow)',
-                  }}
-                >
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <span className="text-[11px] font-bold uppercase tracking-wider" style={{ color: 'var(--outline)' }}>
-                        Total Booked Revenue {headerChannel !== 'ALL' ? `(${headerChannel})` : ''}
-                      </span>
-                      <div className="flex items-baseline gap-2 mt-1">
-                        <span className="text-[28px] font-bold tnum metric-value" style={{ color: 'var(--primary)' }}>
-                          {formatGbp(channelFilteredAnalytics.grossBookedRevenue)}
-                        </span>
-                        <span
-                          className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold tnum"
-                          style={{ backgroundColor: 'var(--tertiary-fixed)', color: 'var(--on-tertiary-container)' }}
-                        >
-                          <ArrowUpRight className="w-3 h-3" />
-                          {channelFilteredAnalytics.activeBookingsCount.toLocaleString()} stays
-                        </span>
-                      </div>
-                    </div>
-                    <Info className="w-4 h-4" style={{ color: 'var(--outline)' }} />
-                  </div>
-                  <div className="my-2">
-                    <MiniSparkline values={revSparkValues} stroke="#3b82f6" fillId="kpiRevGrad" />
-                  </div>
-                  <div
-                    className="flex items-center justify-between text-xs pt-2 border-t tnum"
-                    style={{ borderColor: 'var(--surface-container)', color: 'var(--on-surface-variant)' }}
-                  >
-                    <span>Sold nights: {a.soldRoomNights.toLocaleString()}</span>
-                    <span className="font-semibold" style={{ color: 'var(--tertiary-fixed-dim)' }}>
-                      Real PMS + Smoobu
-                    </span>
-                  </div>
-                </div>
-
-                {/* KPI 2 */}
-                <div
-                  className="rounded-xl p-4 border flex flex-col justify-between"
-                  style={{
-                    backgroundColor: 'var(--surface-container-lowest)',
-                    borderColor: 'var(--card-border)',
-                    boxShadow: 'var(--card-shadow)',
-                  }}
-                >
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <span className="text-[11px] font-bold uppercase tracking-wider" style={{ color: 'var(--outline)' }}>
-                        Average Daily Rate (ADR)
-                      </span>
-                      <div className="flex items-baseline gap-2 mt-1">
-                        <span className="text-[28px] font-bold tnum metric-value" style={{ color: 'var(--primary)' }}>
-                          £{a.adr.toFixed(0)}
-                        </span>
-                        <span
-                          className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold tnum"
-                          style={{ backgroundColor: 'var(--secondary-fixed)', color: 'var(--on-secondary-fixed)' }}
-                        >
-                          Base avg £{policyStats.avgBase.toFixed(0)}
-                        </span>
-                      </div>
-                    </div>
-                    <Info className="w-4 h-4" style={{ color: 'var(--outline)' }} />
-                  </div>
-                  <div className="my-2">
-                    <MiniSparkline values={adrSparkValues} stroke="#38bdf8" />
-                  </div>
-                  <div
-                    className="flex items-center justify-between text-xs pt-2 border-t tnum"
-                    style={{ borderColor: 'var(--surface-container)', color: 'var(--on-surface-variant)' }}
-                  >
-                    <span>Avg lead time: {a.avgLeadTimeDays}d</span>
-                    <span className="font-semibold" style={{ color: 'var(--positive)' }}>
-                      Realized yield
-                    </span>
-                  </div>
-                </div>
-
-                {/* KPI 3 */}
-                <div
-                  className="rounded-xl p-4 border flex flex-col justify-between"
-                  style={{
-                    backgroundColor: 'var(--surface-container-lowest)',
-                    borderColor: 'var(--card-border)',
-                    boxShadow: 'var(--card-shadow)',
-                  }}
-                >
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <span className="text-[11px] font-bold uppercase tracking-wider" style={{ color: 'var(--outline)' }}>
-                        Next 30-Day Occupancy
-                      </span>
-                      <div className="flex items-baseline gap-2 mt-1">
-                        <span className="text-[28px] font-bold tnum metric-value" style={{ color: 'var(--primary)' }}>
-                          {a.next30DaysOccupancyPct}%
-                        </span>
-                        <span
-                          className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold tnum"
-                          style={{ backgroundColor: 'var(--warning-bg)', color: 'var(--warning)' }}
-                        >
-                          {a.cancellationRatePct}% cancel hist
-                        </span>
-                      </div>
-                    </div>
-                    <Info className="w-4 h-4" style={{ color: 'var(--outline)' }} />
-                  </div>
-                  <div className="h-9 my-2 flex items-end gap-1.5 px-1">
-                    {a.monthlyTrend.slice(-8).map((m, idx) => {
-                      const maxB = Math.max(...a.monthlyTrend.slice(-8).map((x) => x.bookings), 1);
-                      const h = Math.max(18, Math.round((m.bookings / maxB) * 100));
-                      return (
-                        <span
-                          key={m.month}
-                          className="flex-1 rounded-t"
-                          style={{
-                            height: `${h}%`,
-                            backgroundColor: idx >= 6 ? 'var(--tertiary-fixed-dim)' : 'var(--secondary-container)',
-                            opacity: idx >= 4 ? 1 : 0.45,
-                          }}
-                          title={`${m.month}: ${m.bookings} bookings`}
-                        />
-                      );
-                    })}
-                  </div>
-                  <div
-                    className="flex items-center justify-between text-xs pt-2 border-t tnum"
-                    style={{ borderColor: 'var(--surface-container)', color: 'var(--on-surface-variant)' }}
-                  >
-                    <span>{a.totalProperties} active units</span>
-                    <span className="font-semibold" style={{ color: 'var(--secondary)' }}>
-                      {a.cancelledCount.toLocaleString()} cancelled
-                    </span>
-                  </div>
-                </div>
-
-                {/* KPI 4 */}
-                <div
-                  className="rounded-xl p-4 border flex flex-col justify-between"
-                  style={{
-                    backgroundColor: 'var(--surface-container-lowest)',
-                    borderColor: 'var(--card-border)',
-                    boxShadow: 'var(--card-shadow)',
-                  }}
-                >
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <span className="text-[11px] font-bold uppercase tracking-wider" style={{ color: 'var(--outline)' }}>
-                        RevPAR (30d Forward Est.)
-                      </span>
-                      <div className="flex items-baseline gap-2 mt-1">
-                        <span className="text-[28px] font-bold tnum metric-value" style={{ color: 'var(--primary)' }}>
-                          £{((a.adr * a.next30DaysOccupancyPct) / 100).toFixed(0)}
-                        </span>
-                        <span
-                          className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold tnum"
-                          style={{ backgroundColor: 'var(--tertiary-fixed)', color: 'var(--on-tertiary-container)' }}
-                        >
-                          {a.beds24MappedCount}/{a.totalProperties} Beds24
-                        </span>
-                      </div>
-                    </div>
-                    <Info className="w-4 h-4" style={{ color: 'var(--outline)' }} />
-                  </div>
-                  <div className="my-2">
-                    <MiniSparkline values={revSparkValues.map((v) => v * 0.78)} stroke="#14b8a6" fillId="kpiRevparGrad" />
-                  </div>
-                  <div
-                    className="flex items-center justify-between text-xs pt-2 border-t tnum"
-                    style={{ borderColor: 'var(--surface-container)', color: 'var(--on-surface-variant)' }}
-                  >
-                    <span>Pending review: {overview?.stateCounts['NeedsReview'] ?? 0}</span>
-                    <span className="font-semibold" style={{ color: 'var(--primary)' }}>
-                      Verified: {overview?.stateCounts['Verified'] ?? 0}
-                    </span>
-                  </div>
-                </div>
-              </section>
-
-              {/* Section 3: Chart + Portfolio Distribution */}
-              <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                <RevenuePacingChart
-                  monthlyTrend={a.monthlyTrend}
-                  avgLeadTimeDays={a.avgLeadTimeDays}
-                  cancellationRatePct={a.cancellationRatePct}
-                  totalRecommendations={recommendations.length}
-                />
-                <PortfolioDistributionCard
-                  totalRevenue={a.grossBookedRevenue}
-                  byChannel={a.byChannel}
-                  byTier={a.byTier}
-                  occupancyNext30Pct={a.next30DaysOccupancyPct}
-                />
-              </section>
-
-              {/* Section 4: 4 Pricing Opportunity Cards */}
-              <PricingOpportunitiesSection
-                recommendations={recommendations}
-                onApproveSingle={(id) =>
-                  void handleAction({ action: 'approve', ids: [id] }, 'Approved recommendation.')
-                }
-                onApproveBatch={(ids) =>
-                  void handleAction({ action: 'approve', ids }, `Approved ${ids.length} recommendations.`)
-                }
-                onInspect={(rec) => {
-                  const full = recommendations.find((r) => r.id === rec.id);
-                  if (full) setInspectedRec(full);
-                  setCmdTab('queue');
-                  setActiveNav('pricing-command');
-                }}
-                busy={Boolean(busyMessage)}
-              />
-
-              {/* Section 5: Property Performance Matrix */}
-              <PropertyPerformanceMatrix
-                properties={a.byProperty}
-                recommendations={recommendations}
-                onSelectPropertyForCalendar={(pid) => {
-                  setSelectedPropertyId(pid);
-                  setCmdTab('calendar');
-                  setActiveNav('pricing-command');
-                }}
-                onOpenDynamicPricing={(pid) => {
-                  setSelectedPropertyId(pid);
-                  setCmdTab('queue');
-                  setActiveNav('pricing-command');
-                }}
-              />
-
-              {/* Section 6: Bottom Calendar Preview & Pricing Intelligence */}
-              <BottomCalendarAndIntelligence
-                selectedProperty={calendarProperty}
-                recommendations={recommendations}
-                holidays={overview?.holidays || []}
-                avgBaseRate={policyStats.avgBase}
-                minFloorAvg={policyStats.minFloor}
-                maxCeilingAvg={policyStats.maxCeiling}
-                adr={a.adr}
-                avgLeadTimeDays={a.avgLeadTimeDays}
-                occupancyNext30Pct={a.next30DaysOccupancyPct}
-                cancellationRatePct={a.cancellationRatePct}
-                pendingCount={overview?.stateCounts['NeedsReview'] ?? 0}
-                onOpenCalendarTab={() => {
-                  setCmdTab('calendar');
-                  setActiveNav('pricing-command');
-                }}
-                onInspectRec={(rec) => {
-                  const full = recommendations.find((r) => r.id === rec.id);
-                  if (full) setInspectedRec(full);
-                  setCmdTab('queue');
-                  setActiveNav('pricing-command');
-                }}
-              />
-            </div>
+          {activeNav === 'overview' && a && channelFilteredAnalytics && overview && (
+            <ExecutiveIntelligenceView
+              analytics={a}
+              channelFilteredAnalytics={channelFilteredAnalytics}
+              headerChannel={headerChannel}
+              properties={overview.properties}
+              recommendations={recommendations}
+              holidays={overview.holidays}
+              stateCounts={overview.stateCounts}
+              emergencyPause={overview.emergencyPause}
+              pmsBridgeConfigured={overview.pmsBridgeConfigured}
+              mlSummary={overview.mlSummary}
+              policyStats={policyStats}
+              calendarProperty={calendarProperty}
+              busy={Boolean(busyMessage)}
+              onApproveSingle={(id) =>
+                void handleAction({ action: 'approve', ids: [id] }, 'Approved recommendation.')
+              }
+              onApproveBatch={(ids) =>
+                void handleAction({ action: 'approve', ids }, `Approved ${ids.length} recommendations.`)
+              }
+              onInspectRec={(rec) => {
+                const full = recommendations.find((r) => r.id === rec.id);
+                if (full) setInspectedRec(full);
+                setCmdTab('queue');
+                setActiveNav('pricing-command');
+              }}
+              onOpenCalendarTab={(propertyId) => {
+                if (propertyId) setSelectedPropertyId(propertyId);
+                setCmdTab('calendar');
+                setActiveNav('pricing-command');
+              }}
+              onOpenDynamicPricing={(propertyId) => {
+                if (propertyId) setSelectedPropertyId(propertyId);
+                setCmdTab('queue');
+                setActiveNav('pricing-command');
+              }}
+              onOpenMl={() => {
+                setMlTab('forecasts');
+                setActiveNav('predictive-ml');
+              }}
+              onOpenAutomation={() => {
+                setAutoTab('publishing');
+                setActiveNav('automation-dist');
+              }}
+            />
           )}
 
           {/* ===================== 06 PORTFOLIO & PROPERTY INTELLIGENCE ===================== */}

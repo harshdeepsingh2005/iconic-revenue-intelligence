@@ -12,8 +12,11 @@ export interface PortfolioAnalyticsSummary {
   adr: number;
   avgLeadTimeDays: number;
   next30DaysOccupancyPct: number;
-  byChannel: Array<{ channel: string; bookings: number; cancelled: number; revenue: number }>;
-  monthlyTrend: Array<{ month: string; revenue: number; bookings: number; cancelled: number }>;
+  forwardOtbRevpar30d: number;
+  revenueGrowthMomPct: number | null;
+  revenueGrowthLabel: string | null;
+  byChannel: Array<{ channel: string; bookings: number; cancelled: number; revenue: number; nights: number }>;
+  monthlyTrend: Array<{ month: string; revenue: number; bookings: number; cancelled: number; revpar: number }>;
   byProperty: Array<{
     id: string;
     name: string;
@@ -72,7 +75,7 @@ export async function getPortfolioAnalytics(
   let leadTimeSamples = 0;
   let next30OccupiedNights = 0;
 
-  const channelMap = new Map<string, { bookings: number; cancelled: number; revenue: number }>();
+  const channelMap = new Map<string, { bookings: number; cancelled: number; revenue: number; nights: number }>();
   const monthMap = new Map<string, { revenue: number; bookings: number; cancelled: number }>();
   const dowLabels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const dowStats = dowLabels.map((day) => ({ day, bookings: 0, revenue: 0, nights: 0 }));
@@ -94,7 +97,7 @@ export async function getPortfolioAnalytics(
   >();
 
   for (const r of reservations) {
-    const ch = channelMap.get(r.source) || { bookings: 0, cancelled: 0, revenue: 0 };
+    const ch = channelMap.get(r.source) || { bookings: 0, cancelled: 0, revenue: 0, nights: 0 };
     const monthKey = r.checkInDate.toISOString().slice(0, 7);
     const mo = monthMap.get(monthKey) || { revenue: 0, bookings: 0, cancelled: 0 };
     const pm = propMap.get(r.propertyId) || {
@@ -138,6 +141,7 @@ export async function getPortfolioAnalytics(
       soldRoomNights += r.nights;
       ch.bookings++;
       ch.revenue += r.totalAmount;
+      ch.nights += r.nights;
       mo.bookings++;
       mo.revenue += r.totalAmount;
       pm.bookings++;
@@ -195,6 +199,37 @@ export async function getPortfolioAnalytics(
     100,
     Number(((next30OccupiedNights / capacityNext30) * 100).toFixed(1))
   );
+  const forwardOtbRevpar30d = Number((forwardRevenue30d / capacityNext30).toFixed(2));
+
+  const sortedMonthly = Array.from(monthMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([month, stats]) => ({
+      month,
+      revenue: Number(stats.revenue.toFixed(2)),
+      bookings: stats.bookings,
+      cancelled: stats.cancelled,
+      revpar: Number((stats.revenue / capacityNext30).toFixed(2)),
+    }));
+
+  // Compute MoM revenue growth across the latest 2 completed/substantial months (ignore partial current month if < 30% of prior month bookings)
+  let revenueGrowthMomPct: number | null = null;
+  let revenueGrowthLabel: string | null = null;
+  if (sortedMonthly.length >= 3) {
+    const last = sortedMonthly[sortedMonthly.length - 1];
+    const prev = sortedMonthly[sortedMonthly.length - 2];
+    const prev2 = sortedMonthly[sortedMonthly.length - 3];
+    const curMonth = last.bookings < prev.bookings * 0.35 ? prev : last;
+    const priorMonth = curMonth === prev ? prev2 : prev;
+    if (priorMonth.revenue > 0) {
+      revenueGrowthMomPct = Number((((curMonth.revenue - priorMonth.revenue) / priorMonth.revenue) * 100).toFixed(1));
+      revenueGrowthLabel = `${curMonth.month} vs ${priorMonth.month}`;
+    }
+  } else if (sortedMonthly.length === 2 && sortedMonthly[0].revenue > 0) {
+    revenueGrowthMomPct = Number(
+      (((sortedMonthly[1].revenue - sortedMonthly[0].revenue) / sortedMonthly[0].revenue) * 100).toFixed(1)
+    );
+    revenueGrowthLabel = `${sortedMonthly[1].month} vs ${sortedMonthly[0].month}`;
+  }
 
   return {
     totalProperties: properties.length,
@@ -209,22 +244,19 @@ export async function getPortfolioAnalytics(
     adr: soldRoomNights > 0 ? Number((grossBookedRevenue / soldRoomNights).toFixed(2)) : 0,
     avgLeadTimeDays: leadTimeSamples > 0 ? Number((leadTimeSumDays / leadTimeSamples).toFixed(1)) : 0,
     next30DaysOccupancyPct,
+    forwardOtbRevpar30d,
+    revenueGrowthMomPct,
+    revenueGrowthLabel,
     byChannel: Array.from(channelMap.entries())
       .map(([channel, stats]) => ({
         channel,
         bookings: stats.bookings,
         cancelled: stats.cancelled,
         revenue: Number(stats.revenue.toFixed(2)),
+        nights: stats.nights,
       }))
       .sort((a, b) => b.revenue - a.revenue),
-    monthlyTrend: Array.from(monthMap.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([month, stats]) => ({
-        month,
-        revenue: Number(stats.revenue.toFixed(2)),
-        bookings: stats.bookings,
-        cancelled: stats.cancelled,
-      })),
+    monthlyTrend: sortedMonthly,
     byProperty: properties.map((p) => {
       const s = propMap.get(p.id) || {
         bookings: 0,

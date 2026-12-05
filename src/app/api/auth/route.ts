@@ -79,6 +79,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  try {
   const clientIp = getClientIp(req);
   const rl = await checkRateLimitAsync(`auth:${clientIp}`, 15, 60000);
   if (!rl.allowed) {
@@ -277,4 +278,10 @@ export async function POST(req: NextRequest) {
   }
 
   return NextResponse.json({ success: false, error: 'Unsupported auth action' }, { status: 400 });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { success: false, error: err instanceof Error ? err.message : 'Authentication request failed' },
+      { status: 500 }
+    );
+  }
 }

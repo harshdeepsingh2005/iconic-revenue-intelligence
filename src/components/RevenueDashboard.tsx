@@ -246,6 +246,11 @@ export function RevenueDashboard() {
   const [govTab, setGovTab] = useState<'registry' | 'settings' | 'audit'>('registry');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
   const [recommendations, setRecommendations] = useState<RecommendationRow[]>([]);
   const [selectedPropertyId, setSelectedPropertyId] = useState<string>('ALL');
   const [headerChannel, setHeaderChannel] = useState<string>('ALL');
@@ -290,6 +295,12 @@ export function RevenueDashboard() {
     ]);
     const ovJson = await ovRes.json();
     const recJson = await recRes.json();
+    if (ovRes.status === 401 || recRes.status === 401) {
+      setAuthRequired(true);
+      setOverview(null);
+      return;
+    }
+    setAuthRequired(false);
     if (ovJson.success) setOverview(ovJson.data);
     if (recJson.success) {
       setRecommendations(recJson.data);
@@ -836,6 +847,96 @@ export function RevenueDashboard() {
               }}
             >
               {toast.text}
+            </div>
+          )}
+
+          {authRequired && !overview && (
+            <div
+              className="max-w-md mx-auto my-12 rounded-2xl border p-6 space-y-4"
+              style={{
+                backgroundColor: 'var(--surface-container-lowest)',
+                borderColor: 'var(--card-border)',
+                boxShadow: 'var(--card-shadow)',
+              }}
+            >
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-wider" style={{ color: 'var(--tertiary)' }}>
+                  ICONIC SPACES · OPERATOR AUTHENTICATION
+                </div>
+                <h2 className="text-xl font-bold mt-1" style={{ color: 'var(--primary)' }}>
+                  Sign in to Revenue Intelligence
+                </h2>
+                <p className="text-xs mt-1" style={{ color: 'var(--on-surface-variant)' }}>
+                  Production authentication is active. Sign in with your Iconic Spaces operator account to load live portfolio data, PMS sync, and ML controls.
+                </p>
+              </div>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setLoginBusy(true);
+                  setLoginError(null);
+                  try {
+                    const res = await fetch('/api/auth', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ action: 'login', email: loginEmail, password: loginPassword }),
+                    });
+                    const j = (await res.json()) as { success?: boolean; error?: string };
+                    if (!j.success) {
+                      setLoginError(j.error || 'Invalid credentials');
+                    } else {
+                      setLoginPassword('');
+                      setAuthRequired(false);
+                      await loadData();
+                    }
+                  } finally {
+                    setLoginBusy(false);
+                  }
+                }}
+                className="space-y-3"
+              >
+                <div>
+                  <label className="block text-xs font-semibold mb-1" style={{ color: 'var(--on-surface-variant)' }}>
+                    Operator Email
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    placeholder="admin@iconic-spaces.co.uk"
+                    className="w-full px-3 py-2 rounded-lg text-sm border"
+                    style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)', color: 'var(--on-surface)' }}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1" style={{ color: 'var(--on-surface-variant)' }}>
+                    Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Enter operator password"
+                    className="w-full px-3 py-2 rounded-lg text-sm border"
+                    style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)', color: 'var(--on-surface)' }}
+                  />
+                </div>
+                {loginError && (
+                  <div className="text-xs font-semibold" style={{ color: 'var(--error)' }}>
+                    {loginError}
+                  </div>
+                )}
+                <button
+                  type="submit"
+                  disabled={loginBusy}
+                  className="w-full py-2.5 rounded-lg text-sm font-semibold transition-opacity disabled:opacity-55"
+                  style={{ backgroundColor: 'var(--secondary-container)', color: 'var(--on-secondary)' }}
+                >
+                  {loginBusy ? 'Signing in...' : 'Sign In'}
+                </button>
+              </form>
             </div>
           )}
 

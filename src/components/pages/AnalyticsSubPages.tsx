@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Calendar, Download, ShieldAlert, TrendingUp } from 'lucide-react';
 import { PortfolioDistributionCard, RevenuePacingChart } from '../OverviewCharts';
 import { MatrixPropertyRow } from '../OverviewSections';
@@ -261,6 +261,27 @@ export function MarketIntelligenceView({
   );
 }
 
+interface CompetitorComparisonRow {
+  id: string;
+  competitorName: string;
+  propertyId: string | null;
+  submarket: string;
+  stayDate: string;
+  observedRate: number;
+  available: boolean;
+  minStay: number | null;
+  currency: string;
+  source: string;
+  observedAt: string;
+  iconicPropertyName: string | null;
+  iconicPropertyCode: string | null;
+  iconicBaseRate: number | null;
+  iconicDynamicRate: number | null;
+  iconicShadowRate: number | null;
+  iconicLifecycleState: string | null;
+  variancePct: number | null;
+}
+
 export function CompetitorAnalysisView({
   analytics,
   onInspectProperty,
@@ -269,6 +290,78 @@ export function CompetitorAnalysisView({
   onInspectProperty?: (propertyId: string) => void;
 }) {
   const [subFilter, setSubFilter] = useState<'all' | 'cardiff' | 'london' | 'large'>('all');
+  const [compRows, setCompRows] = useState<CompetitorComparisonRow[]>([]);
+  const [compLoading, setCompLoading] = useState(true);
+  const [compError, setCompError] = useState<string | null>(null);
+  const [compName, setCompName] = useState('');
+  const [compPropId, setCompPropId] = useState(analytics.byProperty[0]?.id || '');
+  const [compDate, setCompDate] = useState(new Date(Date.now() + 86400000).toISOString().slice(0, 10));
+  const [compRate, setCompRate] = useState('');
+  const [compSource, setCompSource] = useState('Airbnb Observed');
+  const [compBusy, setCompBusy] = useState(false);
+
+  const loadCompetitors = useCallback(async () => {
+    setCompLoading(true);
+    try {
+      const res = await fetch('/api/competitors', { cache: 'no-store' });
+      const json = (await res.json()) as { success?: boolean; data?: CompetitorComparisonRow[]; error?: string };
+      if (json.success && json.data) {
+        setCompRows(json.data);
+        setCompError(null);
+      } else if (json.error) {
+        setCompError(json.error);
+      }
+    } catch {
+      setCompError('Unable to load competitor observations.');
+    } finally {
+      setCompLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCompetitors();
+  }, [loadCompetitors]);
+
+  const handleAddCompetitor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const rateNum = Number(compRate);
+    if (!compName.trim() || !compPropId || !Number.isFinite(rateNum) || rateNum <= 0) return;
+    setCompBusy(true);
+    setCompError(null);
+    try {
+      const res = await fetch('/api/competitors', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          competitorName: compName.trim(),
+          propertyId: compPropId,
+          stayDate: compDate,
+          observedRate: rateNum,
+          source: compSource,
+        }),
+      });
+      const json = (await res.json()) as { success?: boolean; error?: string };
+      if (!json.success) {
+        setCompError(json.error || 'Failed to save competitor rate');
+      } else {
+        setCompName('');
+        setCompRate('');
+        await loadCompetitors();
+      }
+    } finally {
+      setCompBusy(false);
+    }
+  };
+
+  const handleDeleteCompetitor = async (id: string) => {
+    setCompBusy(true);
+    try {
+      await fetch(`/api/competitors?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await loadCompetitors();
+    } finally {
+      setCompBusy(false);
+    }
+  };
 
   const tierAdrMap = useMemo(() => {
     const m = new Map<number, number[]>();
@@ -301,8 +394,168 @@ export function CompetitorAnalysisView({
       >
         <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
         <div>
-          <strong>External Comp-Set Provider Not Yet Connected (`MARKET_DATA_API_KEY` unset):</strong>{' '}
-          No synthetic competitor rates are invented. Below is the real <strong>Internal Peer Comp-Set Matrix</strong> benchmarking each of your {analytics.totalProperties} Iconic Spaces properties against both its own Base Rate and its Bedroom-Tier Peer ADR.
+          <strong>Automated External Feed Disconnected (`MARKET_DATA_API_KEY` unset):</strong>{' '}
+          No synthetic competitor rates are invented. Use the <strong>Observed Competitor vs Dynamic Rate Comparison</strong> below to log actual competitor property rates you check on Airbnb / Booking.com and compare them directly against Iconic&apos;s dynamic recommended rates.
+        </div>
+      </div>
+
+      {/* Actual Competitor Property vs Dynamic Rate Comparison */}
+      <div
+        className="rounded-xl border overflow-hidden"
+        style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+      >
+        <div className="p-4 border-b flex flex-wrap items-center justify-between gap-2" style={{ borderColor: 'var(--card-border)' }}>
+          <div>
+            <h3 className="text-sm font-bold">Observed Competitor Property vs Dynamic Rate Comparison ({compRows.length})</h3>
+            <p className="text-xs" style={{ color: 'var(--on-surface-variant)' }}>
+              External competitor rates logged by your team or licensed feed, compared against Iconic&apos;s Base &amp; Dynamic Recommended rates for the exact stay date.
+            </p>
+          </div>
+          <StatusBadge state={compRows.length > 0 ? 'Verified' : 'NeedsReview'} />
+        </div>
+
+        <form onSubmit={(e) => void handleAddCompetitor(e)} className="p-4 border-b grid grid-cols-1 sm:grid-cols-6 gap-2.5 items-end" style={{ borderColor: 'var(--card-border)', backgroundColor: 'var(--surface-container-low)' }}>
+          <div>
+            <label className="block text-[10px] font-bold uppercase mb-1" style={{ color: 'var(--outline)' }}>Competitor Property</label>
+            <input
+              type="text"
+              required
+              placeholder="e.g. Cardiff Bay 2BR Loft"
+              value={compName}
+              onChange={(e) => setCompName(e.target.value)}
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs border"
+              style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold uppercase mb-1" style={{ color: 'var(--outline)' }}>Compare Against Iconic Unit</label>
+            <select
+              value={compPropId}
+              onChange={(e) => setCompPropId(e.target.value)}
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs border"
+              style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+            >
+              {analytics.byProperty.map((p) => (
+                <option key={p.id} value={p.id}>{p.name} (£{p.baseRate} base)</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold uppercase mb-1" style={{ color: 'var(--outline)' }}>Stay Date</label>
+            <input
+              type="date"
+              required
+              value={compDate}
+              onChange={(e) => setCompDate(e.target.value)}
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs border"
+              style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold uppercase mb-1" style={{ color: 'var(--outline)' }}>Observed Rate (£)</label>
+            <input
+              type="number"
+              required
+              min={1}
+              step="1"
+              placeholder="165"
+              value={compRate}
+              onChange={(e) => setCompRate(e.target.value)}
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs border tnum"
+              style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold uppercase mb-1" style={{ color: 'var(--outline)' }}>Source</label>
+            <select
+              value={compSource}
+              onChange={(e) => setCompSource(e.target.value)}
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs border"
+              style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+            >
+              <option value="Airbnb Observed">Airbnb Observed</option>
+              <option value="Booking.com Observed">Booking.com Observed</option>
+              <option value="Direct Website Observed">Direct Website Observed</option>
+            </select>
+          </div>
+          <button
+            type="submit"
+            disabled={compBusy}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap"
+            style={{ backgroundColor: 'var(--secondary-container)', color: 'var(--on-secondary)' }}
+          >
+            {compBusy ? 'Saving...' : 'Log & Compare'}
+          </button>
+        </form>
+
+        {compError && (
+          <div className="px-4 py-2 text-xs font-semibold" style={{ color: 'var(--error)' }}>
+            {compError}
+          </div>
+        )}
+
+        <div className="overflow-x-auto">
+          {compLoading ? (
+            <div className="p-6 text-center text-xs" style={{ color: 'var(--on-surface-variant)' }}>Loading competitor comparisons...</div>
+          ) : compRows.length === 0 ? (
+            <div className="p-6 text-center text-xs" style={{ color: 'var(--on-surface-variant)' }}>
+              No observed competitor property rates logged yet. Enter a competitor listing rate above to compare against your dynamic nightly recommendations.
+            </div>
+          ) : (
+            <table className="w-full text-xs">
+              <thead style={{ backgroundColor: 'var(--surface-container-low)', color: 'var(--outline)' }}>
+                <tr className="text-left border-b" style={{ borderColor: 'var(--card-border)' }}>
+                  <th className="p-3">Competitor Property</th>
+                  <th className="p-3">Iconic Comparable Unit</th>
+                  <th className="p-3">Stay Date</th>
+                  <th className="p-3 text-right">Competitor Rate</th>
+                  <th className="p-3 text-right">Iconic Base</th>
+                  <th className="p-3 text-right">Iconic Dynamic Rate</th>
+                  <th className="p-3 text-right">Positioning</th>
+                  <th className="p-3">Source</th>
+                  <th className="p-3 text-right">Remove</th>
+                </tr>
+              </thead>
+              <tbody>
+                {compRows.map((c) => (
+                  <tr key={c.id} className="border-t" style={{ borderColor: 'var(--card-border)' }}>
+                    <td className="p-3 font-semibold">{c.competitorName}</td>
+                    <td className="p-3" style={{ color: 'var(--on-surface-variant)' }}>{c.iconicPropertyName || 'Submarket Only'}</td>
+                    <td className="p-3 font-mono">{c.stayDate}</td>
+                    <td className="p-3 text-right tnum font-bold">£{c.observedRate.toFixed(0)}</td>
+                    <td className="p-3 text-right tnum">{c.iconicBaseRate != null ? `£${c.iconicBaseRate.toFixed(0)}` : '—'}</td>
+                    <td className="p-3 text-right tnum font-bold" style={{ color: 'var(--primary)' }}>
+                      {c.iconicDynamicRate != null ? `£${c.iconicDynamicRate.toFixed(0)}` : 'No rec'}
+                    </td>
+                    <td
+                      className="p-3 text-right tnum font-semibold"
+                      style={{
+                        color:
+                          c.variancePct == null
+                            ? 'var(--outline)'
+                            : c.variancePct > 0
+                            ? 'var(--positive)'
+                            : 'var(--warning)',
+                      }}
+                    >
+                      {c.variancePct != null ? `${c.variancePct >= 0 ? '+' : ''}${c.variancePct}%` : '—'}
+                    </td>
+                    <td className="p-3 text-[11px]" style={{ color: 'var(--on-surface-variant)' }}>{c.source}</td>
+                    <td className="p-3 text-right">
+                      <button
+                        disabled={compBusy}
+                        onClick={() => void handleDeleteCompetitor(c.id)}
+                        className="px-2 py-0.5 rounded border text-[11px]"
+                        style={{ borderColor: 'var(--card-border)', color: 'var(--on-surface-variant)' }}
+                      >
+                        Remove
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
 

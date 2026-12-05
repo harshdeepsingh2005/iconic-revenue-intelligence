@@ -5,10 +5,13 @@ import { authorizeActiveRequest, checkRateLimitAsync, getClientIp } from '@/lib/
 import { setGlobalEmergencyPause } from '@/lib/publishing/service';
 
 const PolicyUpdateSchema = z.object({
-  type: z.enum(['property_policy', 'emergency_pause']),
+  type: z.enum(['property_policy', 'emergency_pause', 'organisation_settings']),
   actor: z.string().min(1).optional(),
   propertyId: z.string().optional(),
   emergencyPause: z.boolean().optional(),
+  orgName: z.string().min(2).max(120).optional(),
+  timezone: z.string().min(2).max(64).optional(),
+  currency: z.string().length(3).optional(),
   minFloorRate: z.number().positive().optional(),
   maxCeilingRate: z.number().positive().optional(),
   maxDailyChangePct: z.number().min(1).max(100).optional(),
@@ -49,6 +52,47 @@ export async function PUT(req: NextRequest) {
         auth.actor.organisationId
       );
       return NextResponse.json({ success: true, data: { emergencyPause: state } });
+    }
+
+    if (input.type === 'organisation_settings') {
+      const auth = await authorizeActiveRequest(
+        req,
+        input.autoPublishEnabled !== undefined ? 'toggle_auto_publish' : 'manage_rules'
+      );
+      if (!auth.ok) {
+        return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
+      }
+      const existingOrg = await db.organisation.findUnique({
+        where: { id: auth.actor.organisationId },
+      });
+      if (!existingOrg) {
+        return NextResponse.json({ success: false, error: 'Organisation not found' }, { status: 404 });
+      }
+      const updatedOrg = await db.organisation.update({
+        where: { id: existingOrg.id },
+        data: {
+          name: input.orgName ?? existingOrg.name,
+          timezone: input.timezone ?? existingOrg.timezone,
+          currency: input.currency ? input.currency.toUpperCase() : existingOrg.currency,
+          autoPublishEnabled: input.autoPublishEnabled ?? existingOrg.autoPublishEnabled,
+        },
+      });
+      await db.auditEvent.create({
+        data: {
+          organisationId: auth.actor.organisationId,
+          actor: auth.actor.email,
+          action: 'ORGANISATION_SETTINGS_UPDATED',
+          scopeType: 'Organisation',
+          scopeId: updatedOrg.id,
+          newValue: JSON.stringify({
+            name: updatedOrg.name,
+            timezone: updatedOrg.timezone,
+            currency: updatedOrg.currency,
+            autoPublishEnabled: updatedOrg.autoPublishEnabled,
+          }),
+        },
+      });
+      return NextResponse.json({ success: true, data: updatedOrg });
     }
 
     const ruleAuth = await authorizeActiveRequest(

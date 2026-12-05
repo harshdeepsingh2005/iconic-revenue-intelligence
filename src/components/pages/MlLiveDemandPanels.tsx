@@ -737,13 +737,18 @@ export function OperatorAuthGovernanceCard({
 }: {
   onRoleChanged?: () => void;
 }) {
-  const [actor, setActor] = useState<{ name: string; email: string; role: string; authenticated: boolean } | null>(null);
-  const [users, setUsers] = useState<Array<{ id: string; email: string; name: string; role: string }>>([]);
+  const [actor, setActor] = useState<{ userId?: string; name: string; email: string; role: string; authenticated: boolean } | null>(null);
+  const [users, setUsers] = useState<Array<{ id: string; email: string; name: string; role: string; isActive?: boolean }>>([]);
   const [devSwitchAllowed, setDevSwitchAllowed] = useState(false);
   const [enforceAuth, setEnforceAuth] = useState(true);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [newName, setNewName] = useState('');
+  const [newEmail, setNewEmail] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newRole, setNewRole] = useState<'Admin' | 'RevenueManager' | 'Operator' | 'Viewer'>('Operator');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const loadAuth = useCallback(async () => {
@@ -772,6 +777,7 @@ export function OperatorAuthGovernanceCard({
   const switchRole = async (role: string) => {
     setBusy(true);
     setAuthError(null);
+    setAuthNotice(null);
     try {
       const res = await fetch('/api/auth', {
         method: 'POST',
@@ -791,6 +797,7 @@ export function OperatorAuthGovernanceCard({
     e.preventDefault();
     setBusy(true);
     setAuthError(null);
+    setAuthNotice(null);
     try {
       const res = await fetch('/api/auth', {
         method: 'POST',
@@ -802,6 +809,7 @@ export function OperatorAuthGovernanceCard({
         setAuthError(j.error || 'Sign in failed');
       } else {
         setPassword('');
+        setAuthNotice('Signed in successfully.');
         await loadAuth();
         onRoleChanged?.();
       }
@@ -812,6 +820,8 @@ export function OperatorAuthGovernanceCard({
 
   const handleLogout = async () => {
     setBusy(true);
+    setAuthError(null);
+    setAuthNotice(null);
     try {
       await fetch('/api/auth', {
         method: 'POST',
@@ -825,14 +835,90 @@ export function OperatorAuthGovernanceCard({
     }
   };
 
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setAuthError(null);
+    setAuthNotice(null);
+    try {
+      const res = await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'create_user',
+          name: newName,
+          email: newEmail,
+          password: newPassword,
+          role: newRole,
+        }),
+      });
+      const j = (await res.json()) as { success?: boolean; error?: string };
+      if (!j.success) {
+        setAuthError(j.error || 'Failed to create user');
+      } else {
+        setNewName('');
+        setNewEmail('');
+        setNewPassword('');
+        setAuthNotice(`Created user (${newRole}).`);
+        await loadAuth();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateUserRole = async (targetUserId: string, role: string) => {
+    setBusy(true);
+    setAuthError(null);
+    setAuthNotice(null);
+    try {
+      const res = await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'update_user_role', targetUserId, role }),
+      });
+      const j = (await res.json()) as { success?: boolean; error?: string };
+      if (!j.success) setAuthError(j.error || 'Role update failed');
+      else {
+        setAuthNotice(`Updated role to ${role}.`);
+        await loadAuth();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleUserStatus = async (targetUserId: string, isActive: boolean) => {
+    setBusy(true);
+    setAuthError(null);
+    setAuthNotice(null);
+    try {
+      const res = await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'set_user_status', targetUserId, isActive }),
+      });
+      const j = (await res.json()) as { success?: boolean; error?: string };
+      if (!j.success) setAuthError(j.error || 'Status update failed');
+      else {
+        setAuthNotice(isActive ? 'User activated.' : 'User deactivated.');
+        await loadAuth();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const isAdmin = actor?.role === 'Admin';
+
   return (
     <div
-      className="rounded-xl border p-4 space-y-3"
+      className="rounded-xl border p-4 space-y-4"
       style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h4 className="text-sm font-bold">Operator Session &amp; Role-Based Access Control (RBAC)</h4>
+          <h4 className="text-sm font-bold">Roles, Users &amp; Operator Session (RBAC)</h4>
           <p className="text-xs" style={{ color: 'var(--on-surface-variant)' }}>
             Active session: <strong>{actor?.name || 'Unauthenticated'}</strong> ({actor?.role || 'None'}){' '}
             {actor?.authenticated
@@ -859,6 +945,17 @@ export function OperatorAuthGovernanceCard({
                 {r}
               </button>
             ))}
+          <a
+            href="/login"
+            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border"
+            style={{
+              backgroundColor: 'var(--surface-container-low)',
+              borderColor: 'var(--card-border)',
+              color: 'var(--on-surface)',
+            }}
+          >
+            Login Page
+          </a>
           {actor?.authenticated && (
             <button
               disabled={busy}
@@ -912,16 +1009,145 @@ export function OperatorAuthGovernanceCard({
           {authError}
         </div>
       )}
-
-      {users.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-[11px]">
-          {users.map((u) => (
-            <div key={u.id} className="p-2.5 rounded-lg border" style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}>
-              <div className="font-bold">{u.role}</div>
-              <div className="truncate" style={{ color: 'var(--on-surface-variant)' }}>{u.email}</div>
-            </div>
-          ))}
+      {authNotice && (
+        <div className="text-xs font-medium" style={{ color: 'var(--positive)' }}>
+          {authNotice}
         </div>
+      )}
+
+      {/* RBAC Permissions Matrix */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+        {[
+          { role: 'Admin', desc: 'Full access: manage users/roles, auto-publish, emergency pause, models & PMS sync' },
+          { role: 'RevenueManager', desc: 'Run pricing, approve/edit, publish to PMS, rules, auto-publish & ML models' },
+          { role: 'Operator', desc: 'Run pricing, approve, reject & edit nightly rates (no PMS publish/ML)' },
+          { role: 'Viewer', desc: 'Read-only access across all 8 intelligence workspaces' },
+        ].map((item) => (
+          <div key={item.role} className="p-2.5 rounded-lg border" style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}>
+            <div className="font-bold">{item.role}</div>
+            <div className="mt-0.5" style={{ color: 'var(--on-surface-variant)' }}>{item.desc}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* User Directory & Role Assignment */}
+      {users.length > 0 && (
+        <div className="overflow-x-auto rounded-lg border" style={{ borderColor: 'var(--card-border)' }}>
+          <table className="w-full text-xs">
+            <thead>
+              <tr style={{ backgroundColor: 'var(--surface-container-low)', color: 'var(--outline)' }}>
+                <th className="text-left py-2 px-3">User</th>
+                <th className="text-left py-2 px-3">Email</th>
+                <th className="text-left py-2 px-3">Role</th>
+                <th className="text-left py-2 px-3">Status</th>
+                {isAdmin && <th className="text-right py-2 px-3">Actions</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {users.map((u) => {
+                const active = u.isActive !== false;
+                return (
+                  <tr key={u.id} className="border-t" style={{ borderColor: 'var(--card-border)' }}>
+                    <td className="py-2 px-3 font-semibold">{u.name}</td>
+                    <td className="py-2 px-3" style={{ color: 'var(--on-surface-variant)' }}>{u.email}</td>
+                    <td className="py-2 px-3">
+                      {isAdmin ? (
+                        <select
+                          disabled={busy}
+                          value={u.role}
+                          onChange={(e) => void handleUpdateUserRole(u.id, e.target.value)}
+                          className="px-2 py-1 rounded border text-xs"
+                          style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+                        >
+                          <option value="Admin">Admin</option>
+                          <option value="RevenueManager">RevenueManager</option>
+                          <option value="Operator">Operator</option>
+                          <option value="Viewer">Viewer</option>
+                        </select>
+                      ) : (
+                        <span className="font-semibold">{u.role}</span>
+                      )}
+                    </td>
+                    <td className="py-2 px-3">
+                      <StatusBadge state={active ? 'Active' : 'Rejected'} />
+                    </td>
+                    {isAdmin && (
+                      <td className="py-2 px-3 text-right">
+                        <button
+                          disabled={busy || u.id === actor?.userId}
+                          onClick={() => void handleToggleUserStatus(u.id, !active)}
+                          className="px-2.5 py-1 rounded border text-[11px] font-semibold disabled:opacity-45"
+                          style={{
+                            backgroundColor: 'var(--surface-container-low)',
+                            borderColor: 'var(--card-border)',
+                          }}
+                        >
+                          {active ? 'Deactivate' : 'Activate'}
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Admin Create User Form */}
+      {isAdmin && (
+        <form onSubmit={(e) => void handleCreateUser(e)} className="pt-2 border-t space-y-2" style={{ borderColor: 'var(--card-border)' }}>
+          <div className="text-xs font-bold">Add Operator / Team Member</div>
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+            <input
+              type="text"
+              required
+              placeholder="Full name"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg text-xs border"
+              style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+            />
+            <input
+              type="email"
+              required
+              placeholder="Email"
+              value={newEmail}
+              onChange={(e) => setNewEmail(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg text-xs border"
+              style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              placeholder="Password (min 8 chars)"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg text-xs border"
+              style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+            />
+            <select
+              value={newRole}
+              onChange={(e) => setNewRole(e.target.value as typeof newRole)}
+              className="px-2.5 py-1.5 rounded-lg text-xs border"
+              style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+            >
+              <option value="Operator">Operator</option>
+              <option value="RevenueManager">RevenueManager</option>
+              <option value="Viewer">Viewer</option>
+              <option value="Admin">Admin</option>
+            </select>
+            <button
+              type="submit"
+              disabled={busy}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold"
+              style={{ backgroundColor: 'var(--secondary-container)', color: 'var(--on-secondary)' }}
+            >
+              Create User
+            </button>
+          </div>
+        </form>
       )}
     </div>
   );

@@ -622,6 +622,23 @@ export function RevenueDashboard() {
           </button>
 
           <button
+            onClick={() => {
+              setActiveNav('governance-control');
+              setGovTab('settings');
+              setMobileMenuOpen(false);
+            }}
+            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border"
+            style={{
+              backgroundColor: 'var(--surface-container-lowest)',
+              borderColor: 'var(--card-border)',
+              color: 'var(--on-surface)',
+            }}
+          >
+            <span>Settings, Roles &amp; Users</span>
+            <span style={{ color: 'var(--tertiary)' }}>Open</span>
+          </button>
+
+          <button
             onClick={handleToggleEmergencyPause}
             className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border"
             style={{
@@ -1770,7 +1787,7 @@ export function RevenueDashboard() {
                 {(
                   [
                     ['registry', 'Model Registry & Shadow Lab'],
-                    ['settings', 'System, RBAC & Release Gates'],
+                    ['settings', 'Settings, Roles & Users'],
                     ['audit', 'Publishing & Audit Trail'],
                   ] as const
                 ).map(([id, label]) => (

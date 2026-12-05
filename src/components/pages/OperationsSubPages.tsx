@@ -687,7 +687,7 @@ export function WorkspaceSettingsView({
               </thead>
               <tbody>
                 {[
-                  ['PMS Auth & Operator RBAC', 'NeedsReview', 'Iconic PMS enforces JWT + 14-module RBAC; add SSO/JWT middleware to dynamic_engine before cloud hosting.'],
+                  ['Operator Auth & RBAC', 'Verified', 'Signed HttpOnly HMAC session cookie, PBKDF2-SHA512 hashing, CSRF checks & 4-role RBAC active.'],
                   ['Live Beds24 Property Mappings', 'NeedsReview', `${properties.filter((p) => p.beds24Mapped).length}/${properties.length} properties mapped in runtime bridge.`],
                   ['Verified Property Coordinates', 'Verified', '23/23 property GPS coordinates imported from smoobu_export_2_years.'],
                   ['ML Shadow & Backtesting', 'Shadow', 'Chronological 70/15/15 validation active; never pushes OTA rates automatically.'],

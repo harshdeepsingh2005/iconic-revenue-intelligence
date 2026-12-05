@@ -277,6 +277,39 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ success: true, data: updated });
   }
 
+  if (body.action === 'update_user_role') {
+    const auth = await authorizeActiveRequest(req, 'manage_users');
+    if (!auth.ok) {
+      return NextResponse.json({ success: false, error: auth.error }, { status: auth.status });
+    }
+    if (!body.targetUserId || !isValidUserRole(body.role)) {
+      return NextResponse.json({ success: false, error: 'targetUserId and valid role required' }, { status: 400 });
+    }
+    const target = await db.user.findFirst({
+      where: { id: body.targetUserId, organisationId: auth.actor.organisationId },
+    });
+    if (!target) {
+      return NextResponse.json({ success: false, error: 'User not found in your organisation' }, { status: 404 });
+    }
+    const updated = await db.user.update({
+      where: { id: target.id },
+      data: { role: body.role },
+      select: { id: true, email: true, role: true, isActive: true },
+    });
+    await db.auditEvent.create({
+      data: {
+        organisationId: auth.actor.organisationId,
+        actor: auth.actor.email,
+        action: 'USER_ROLE_UPDATED',
+        scopeType: 'Security',
+        scopeId: target.id,
+        previousValue: target.role,
+        newValue: body.role,
+      },
+    });
+    return NextResponse.json({ success: true, data: updated });
+  }
+
   return NextResponse.json({ success: false, error: 'Unsupported auth action' }, { status: 400 });
   } catch (err: unknown) {
     return NextResponse.json(

@@ -530,9 +530,44 @@ export function WorkspaceSettingsView({
   onOpenMlLab: () => void;
   busy: boolean;
 }) {
-  const [tab, setTab] = useState<'general' | 'safety' | 'rbac'>('general');
+  const [tab, setTab] = useState<'rbac' | 'general' | 'safety'>('rbac');
   const { data: mlData } = useMlWorkspaceData();
   const autoEnabledCount = properties.filter((p) => p.policy?.autoPublishEnabled).length;
+  const [orgName, setOrgName] = useState('Iconic Spaces Cardiff Ltd.');
+  const [orgTimezone, setOrgTimezone] = useState('Europe/London');
+  const [orgCurrency, setOrgCurrency] = useState('GBP');
+  const [orgAutoPublish, setOrgAutoPublish] = useState(false);
+  const [orgSaving, setOrgSaving] = useState(false);
+  const [orgMsg, setOrgMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const handleSaveOrgSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOrgSaving(true);
+    setOrgMsg(null);
+    try {
+      const res = await fetch('/api/rules', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'organisation_settings',
+          orgName,
+          timezone: orgTimezone,
+          currency: orgCurrency,
+          autoPublishEnabled: orgAutoPublish,
+        }),
+      });
+      const json = (await res.json()) as { success?: boolean; error?: string };
+      if (!json.success) {
+        setOrgMsg({ kind: 'err', text: json.error || 'Failed to save organisation settings' });
+      } else {
+        setOrgMsg({ kind: 'ok', text: 'Organisation settings saved.' });
+      }
+    } catch {
+      setOrgMsg({ kind: 'err', text: 'Network error while saving settings.' });
+    } finally {
+      setOrgSaving(false);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -540,9 +575,9 @@ export function WorkspaceSettingsView({
       <div className="flex flex-wrap items-center gap-1.5">
         {(
           [
-            ['general', 'General & Portfolio'],
+            ['rbac', 'Roles, Users & Access'],
+            ['general', 'Organisation Settings'],
             ['safety', 'Safety, ML & Automation'],
-            ['rbac', 'RBAC & Release Gates'],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -562,35 +597,84 @@ export function WorkspaceSettingsView({
 
       {tab === 'general' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div
+          <form
+            onSubmit={(e) => void handleSaveOrgSettings(e)}
             className="rounded-xl border p-5 space-y-3"
             style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
           >
-            <div className="flex items-center gap-2">
-              <Settings className="w-4 h-4" style={{ color: 'var(--tertiary-fixed-dim)' }} />
-              <h3 className="text-sm font-bold">Organisation Profile &amp; Localisation</h3>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Settings className="w-4 h-4" style={{ color: 'var(--tertiary-fixed-dim)' }} />
+                <h3 className="text-sm font-bold">Organisation Settings &amp; Publishing Gate</h3>
+              </div>
+              <StatusBadge state={orgAutoPublish ? 'Active' : 'Shadow'} />
             </div>
-            <div className="grid grid-cols-2 gap-3 text-xs pt-1">
-              <div className="p-3 rounded-lg border" style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}>
-                <div style={{ color: 'var(--outline)' }}>Tenant Organisation</div>
-                <div className="font-bold mt-0.5">Iconic Spaces Cardiff Ltd.</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs pt-1">
+              <div>
+                <label className="block text-[10px] font-bold uppercase mb-1" style={{ color: 'var(--outline)' }}>Organisation Name</label>
+                <input
+                  type="text"
+                  required
+                  value={orgName}
+                  onChange={(e) => setOrgName(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+                  style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+                />
               </div>
-              <div className="p-3 rounded-lg border" style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}>
-                <div style={{ color: 'var(--outline)' }}>Primary Timezone &amp; Currency</div>
-                <div className="font-bold mt-0.5">Europe/London · GBP (£)</div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase mb-1" style={{ color: 'var(--outline)' }}>Timezone</label>
+                <input
+                  type="text"
+                  required
+                  value={orgTimezone}
+                  onChange={(e) => setOrgTimezone(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+                  style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+                />
               </div>
-              <div className="p-3 rounded-lg border" style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}>
-                <div style={{ color: 'var(--outline)' }}>Managed Inventory</div>
-                <div className="font-bold tnum mt-0.5">{properties.length} Active Properties</div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase mb-1" style={{ color: 'var(--outline)' }}>Currency</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={3}
+                  value={orgCurrency}
+                  onChange={(e) => setOrgCurrency(e.target.value.toUpperCase())}
+                  className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+                  style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+                />
               </div>
-              <div className="p-3 rounded-lg border" style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}>
-                <div style={{ color: 'var(--outline)' }}>Coordinate Coverage</div>
-                <div className="font-bold tnum mt-0.5">
-                  {properties.filter((p) => p.coordinateStatus === 'Verified').length}/{properties.length} Verified
-                </div>
+              <div className="flex items-center gap-2 pt-4">
+                <input
+                  id="org-autopublish"
+                  type="checkbox"
+                  checked={orgAutoPublish}
+                  onChange={(e) => setOrgAutoPublish(e.target.checked)}
+                />
+                <label htmlFor="org-autopublish" className="text-xs font-semibold">
+                  Organisation Auto-Publish Authorisation
+                </label>
               </div>
             </div>
-          </div>
+            {orgMsg && (
+              <div className="text-xs font-semibold" style={{ color: orgMsg.kind === 'ok' ? 'var(--positive)' : 'var(--error)' }}>
+                {orgMsg.text}
+              </div>
+            )}
+            <div className="flex items-center justify-between pt-2">
+              <span className="text-[11px] tnum" style={{ color: 'var(--on-surface-variant)' }}>
+                {properties.length} properties · {properties.filter((p) => p.coordinateStatus === 'Verified').length}/{properties.length} GPS verified
+              </span>
+              <button
+                type="submit"
+                disabled={orgSaving}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50"
+                style={{ backgroundColor: 'var(--secondary-container)', color: 'var(--on-secondary)' }}
+              >
+                {orgSaving ? 'Saving...' : 'Save Settings'}
+              </button>
+            </div>
+          </form>
 
           <div
             className="rounded-xl border p-5 space-y-3"

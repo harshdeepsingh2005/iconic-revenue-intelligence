@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
   Check,
@@ -51,6 +51,7 @@ export interface CalendarProperty {
     minFloorRate: number;
     maxCeilingRate: number;
     defaultMinStay: number;
+    weekendMultiplier?: number;
     isCalibrated: boolean;
     autoPublishEnabled: boolean;
   } | null;
@@ -62,20 +63,54 @@ function getStateAccent(state?: string): { border: string; dot: string; label: s
   switch (state) {
     case 'Approved':
     case 'EditedAndApproved':
-      return { border: 'var(--secondary-container)', dot: 'var(--secondary-container)', label: state === 'EditedAndApproved' ? 'Edited' : 'Approved' };
+      return {
+        border: 'var(--secondary-container)',
+        dot: 'var(--secondary-container)',
+        label: state === 'EditedAndApproved' ? 'Edited' : 'Approved',
+      };
     case 'Verified':
     case 'Submitted':
     case 'Queued':
-      return { border: 'var(--tertiary-fixed-dim)', dot: 'var(--tertiary-fixed-dim)', label: state };
+      return {
+        border: 'var(--tertiary-fixed-dim)',
+        dot: 'var(--tertiary-fixed-dim)',
+        label: state,
+      };
     case 'Rejected':
     case 'Failed':
       return { border: 'var(--error)', dot: 'var(--error)', label: state };
     case 'NeedsReview':
       return { border: 'var(--warning)', dot: 'var(--warning)', label: 'Review' };
     default:
-      return { border: 'var(--card-border)', dot: 'var(--outline)', label: 'Booked' };
+      return { border: 'var(--card-border)', dot: 'var(--outline)', label: 'Policy' };
   }
 }
+
+function estimateFallbackRate(prop: CalendarProperty | null, isWeekend: boolean): number {
+  if (!prop) return 0;
+  const mult = isWeekend ? prop.policy?.weekendMultiplier ?? 1.15 : 1;
+  const raw = Math.round(prop.baseRate * mult);
+  const floor = prop.policy?.minFloorRate ?? 25;
+  const ceiling = prop.policy?.maxCeilingRate ?? 5000;
+  return Math.min(ceiling, Math.max(floor, raw));
+}
+
+const MONTH_NAMES = [
+  'January',
+  'February',
+  'March',
+  'April',
+  'May',
+  'June',
+  'July',
+  'August',
+  'September',
+  'October',
+  'November',
+  'December',
+];
+
+const WEEKDAY_HEADERS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 export function PricingCalendarView({
   properties,
@@ -106,9 +141,18 @@ export function PricingCalendarView({
 }) {
   const activeProp =
     properties.find((p) => p.id === selectedPropertyId) || properties[0] || null;
-  const [startOffsetDays, setStartOffsetDays] = useState(0);
-  const [activeRecId, setActiveRecId] = useState<string | null>(null);
+
+  const now = new Date();
+  const currentYear = now.getUTCFullYear();
+  const currentMonth = now.getUTCMonth();
+
+  const [monthCursor, setMonthCursor] = useState<{ year: number; month: number }>({
+    year: currentYear,
+    month: currentMonth,
+  });
+  const [activeDateStr, setActiveDateStr] = useState<string | null>(null);
   const [editValue, setEditValue] = useState<string>('');
+  const [propFetchedRecs, setPropFetchedRecs] = useState<CalendarRec[] | null>(null);
 
   // Bulk selection state ("Monkey see, monkey do" direct manipulation)
   const [multiSelectMode, setMultiSelectMode] = useState(false);
@@ -117,60 +161,96 @@ export function PricingCalendarView({
   const [bulkMode, setBulkMode] = useState<BulkMode>('pct_delta');
   const [bulkValue, setBulkValue] = useState<string>('10');
 
+  // Load full per-property recommendations so switching properties shows the entire month
+  useEffect(() => {
+    if (!activeProp?.id) return;
+    let cancelled = false;
+    fetch(`/api/recommendations?propertyId=${encodeURIComponent(activeProp.id)}&limit=400`, {
+      cache: 'no-store',
+    })
+      .then((r) => r.json())
+      .then((json) => {
+        if (!cancelled && json?.success && Array.isArray(json.data)) {
+          setPropFetchedRecs(json.data);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPropFetchedRecs(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProp?.id, recommendations]);
+
   const holidayMap = useMemo(() => new Map(holidays.map((h) => [h.date, h.title])), [holidays]);
 
   const propRecs = useMemo(() => {
     if (!activeProp) return [];
-    return recommendations
-      .filter((r) => r.propertyId === activeProp.id)
-      .sort((a, b) => a.stayDate.localeCompare(b.stayDate));
-  }, [recommendations, activeProp]);
+    const baseList =
+      propFetchedRecs && propFetchedRecs.every((r) => r.propertyId === activeProp.id)
+        ? propFetchedRecs
+        : recommendations.filter((r) => r.propertyId === activeProp.id);
+    return [...baseList].sort((a, b) => a.stayDate.localeCompare(b.stayDate));
+  }, [propFetchedRecs, recommendations, activeProp]);
 
   const recByDate = useMemo(
     () => new Map(propRecs.map((r) => [r.stayDate, r])),
     [propRecs]
   );
 
-  // Build 28-day grid starting from startOffsetDays
-  const gridCells = useMemo(() => {
-    const base = new Date();
+  // Build true Monthly Calendar grid (Mon..Sun aligned with leading empty padding)
+  const { leadingEmptyCount, monthCells, monthLabel } = useMemo(() => {
+    const { year, month } = monthCursor;
+    const firstDay = new Date(Date.UTC(year, month, 1));
+    const daysInMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+    // Convert Sun(0)..Sat(6) to Mon(0)..Sun(6)
+    const leading = (firstDay.getUTCDay() + 6) % 7;
+    const dowNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     const cells: Array<{
       dateStr: string;
-      label: string;
+      dayNum: number;
       dow: string;
-      dowNum: number;
       isWeekend: boolean;
       rec?: CalendarRec;
+      fallbackRate: number;
       holiday?: string;
     }> = [];
-    const dowNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    for (let i = 0; i < 28; i++) {
-      const d = new Date(base.getTime() + (startOffsetDays + i) * 86400000);
+
+    for (let day = 1; day <= daysInMonth; day++) {
+      const d = new Date(Date.UTC(year, month, day));
       const dateStr = d.toISOString().slice(0, 10);
       const dowNum = d.getUTCDay();
+      const isWeekend = dowNum === 5 || dowNum === 6;
       cells.push({
         dateStr,
-        label: dateStr.slice(5),
+        dayNum: day,
         dow: dowNames[dowNum],
-        dowNum,
-        isWeekend: dowNum === 5 || dowNum === 6,
+        isWeekend,
         rec: recByDate.get(dateStr),
+        fallbackRate: estimateFallbackRate(activeProp, isWeekend),
         holiday: holidayMap.get(dateStr),
       });
     }
-    return cells;
-  }, [startOffsetDays, recByDate, holidayMap]);
+
+    return {
+      leadingEmptyCount: leading,
+      monthCells: cells,
+      monthLabel: `${MONTH_NAMES[month]} ${year}`,
+    };
+  }, [monthCursor, recByDate, activeProp, holidayMap]);
 
   const visibleRecs = useMemo(
-    () => gridCells.map((c) => c.rec).filter((r): r is CalendarRec => Boolean(r)),
-    [gridCells]
+    () => monthCells.map((c) => c.rec).filter((r): r is CalendarRec => Boolean(r)),
+    [monthCells]
   );
 
-  const activeRec =
-    propRecs.find((r) => r.id === activeRecId) ||
-    visibleRecs[0] ||
-    propRecs[0] ||
+  const activeCell =
+    monthCells.find((c) => c.dateStr === activeDateStr) ||
+    monthCells.find((c) => Boolean(c.rec)) ||
+    monthCells[0] ||
     null;
+
+  const activeRec = activeCell?.rec || null;
 
   const selectedRecs = useMemo(
     () => propRecs.filter((r) => selectedIds.has(r.id)),
@@ -193,6 +273,13 @@ export function PricingCalendarView({
     .map((r) => r.id);
   const verifiedPropCount = propRecs.filter((r) => r.lifecycleState === 'Verified').length;
 
+  const shiftMonth = (delta: number) => {
+    setMonthCursor((prev) => {
+      const d = new Date(Date.UTC(prev.year, prev.month + delta, 1));
+      return { year: d.getUTCFullYear(), month: d.getUTCMonth() };
+    });
+  };
+
   const toggleId = (id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -214,17 +301,19 @@ export function PricingCalendarView({
     });
   };
 
-  const handleTileClick = (rec: CalendarRec, shiftKey: boolean) => {
-    setActiveRecId(rec.id);
-    setEditValue(String(rec.approvedRate ?? rec.recommendedRate));
+  const handleTileClick = (cell: (typeof monthCells)[number], shiftKey: boolean) => {
+    setActiveDateStr(cell.dateStr);
+    const r = cell.rec;
+    setEditValue(String(r ? r.approvedRate ?? r.recommendedRate : cell.fallbackRate));
 
+    if (!r) return;
     if (shiftKey && anchorDate) {
-      selectRange(anchorDate, rec.stayDate);
+      selectRange(anchorDate, r.stayDate);
     } else if (multiSelectMode) {
-      toggleId(rec.id);
-      setAnchorDate(rec.stayDate);
+      toggleId(r.id);
+      setAnchorDate(r.stayDate);
     } else {
-      setAnchorDate(rec.stayDate);
+      setAnchorDate(r.stayDate);
     }
   };
 
@@ -258,7 +347,11 @@ export function PricingCalendarView({
   }, [selectedRecs, bulkMode, bulkValue]);
 
   const currentEditRate = Number(
-    editValue !== '' ? editValue : activeRec ? activeRec.approvedRate ?? activeRec.recommendedRate : 0
+    editValue !== ''
+      ? editValue
+      : activeRec
+      ? activeRec.approvedRate ?? activeRec.recommendedRate
+      : activeCell?.fallbackRate ?? 0
   );
 
   const nudgeInspectorRate = (pctDelta: number) => {
@@ -267,9 +360,12 @@ export function PricingCalendarView({
     setEditValue(String(Math.max(1, Math.round(base * (1 + pctDelta / 100)))));
   };
 
+  const isCurrentMonth =
+    monthCursor.year === currentYear && monthCursor.month === currentMonth;
+
   return (
     <div className="space-y-3">
-      {/* Top Property & Window Command Bar */}
+      {/* Top Property & Monthly Navigation Command Bar */}
       <div
         className="p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3"
         style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
@@ -280,7 +376,7 @@ export function PricingCalendarView({
             value={activeProp?.id || ''}
             onChange={(e) => {
               onSelectProperty(e.target.value);
-              setActiveRecId(null);
+              setActiveDateStr(null);
               setEditValue('');
               setSelectedIds(new Set());
               setAnchorDate(null);
@@ -298,7 +394,11 @@ export function PricingCalendarView({
           {activeProp?.policy && (
             <span
               className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border tnum"
-              style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)', color: 'var(--on-surface-variant)' }}
+              style={{
+                backgroundColor: 'var(--surface-container-low)',
+                borderColor: 'var(--card-border)',
+                color: 'var(--on-surface-variant)',
+              }}
             >
               <span>Bounds £{activeProp.policy.minFloorRate}–£{activeProp.policy.maxCeilingRate}</span>
               <span>·</span>
@@ -311,30 +411,27 @@ export function PricingCalendarView({
             style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
           >
             <button
-              aria-label="Earlier window"
-              disabled={startOffsetDays <= 0}
-              onClick={() => setStartOffsetDays((d) => Math.max(0, d - 7))}
-              className="p-0.5 disabled:opacity-40"
+              aria-label="Previous month"
+              onClick={() => shiftMonth(-1)}
+              className="p-0.5 hover:opacity-80"
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
-            <span className="px-1.5 tnum">
-              Days +{startOffsetDays} to +{startOffsetDays + 28}
-            </span>
+            <span className="px-2 min-w-[116px] text-center">{monthLabel}</span>
             <button
-              aria-label="Later window"
-              onClick={() => setStartOffsetDays((d) => d + 7)}
-              className="p-0.5"
+              aria-label="Next month"
+              onClick={() => shiftMonth(1)}
+              className="p-0.5 hover:opacity-80"
             >
               <ChevronRight className="w-4 h-4" />
             </button>
-            {startOffsetDays > 0 && (
+            {!isCurrentMonth && (
               <button
-                onClick={() => setStartOffsetDays(0)}
-                className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold"
+                onClick={() => setMonthCursor({ year: currentYear, month: currentMonth })}
+                className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold whitespace-nowrap"
                 style={{ backgroundColor: 'var(--surface-container)', color: 'var(--primary)' }}
               >
-                Today
+                This Month
               </button>
             )}
           </div>
@@ -379,7 +476,7 @@ export function PricingCalendarView({
               borderColor: multiSelectMode ? 'var(--secondary-container)' : 'var(--card-border)',
               color: multiSelectMode ? 'var(--on-secondary)' : 'var(--primary)',
             }}
-            title="When enabled, clicking any date toggles bulk selection. You can also Shift+Click or use checkboxes anytime."
+            title="When enabled, clicking any priced date toggles bulk selection. You can also Shift+Click or use checkboxes anytime."
           >
             {multiSelectMode ? <CheckSquare className="w-3.5 h-3.5" /> : <Square className="w-3.5 h-3.5" />}
             <span>Bulk Select {multiSelectMode ? 'ON' : 'Mode'}</span>
@@ -392,10 +489,10 @@ export function PricingCalendarView({
           <button
             disabled={visibleRecs.length === 0}
             onClick={() => {
-              const ids = gridCells.filter((c) => c.isWeekend && c.rec).map((c) => c.rec!.id);
+              const ids = monthCells.filter((c) => c.isWeekend && c.rec).map((c) => c.rec!.id);
               setSelectedIds(new Set(ids));
             }}
-            className="h-7 px-2.5 rounded-md text-[11px] font-semibold border disabled:opacity-40"
+            className="h-7 px-2.5 rounded-md text-[11px] font-semibold border whitespace-nowrap shrink-0 disabled:opacity-40"
             style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
           >
             Weekends
@@ -403,10 +500,10 @@ export function PricingCalendarView({
           <button
             disabled={visibleRecs.length === 0}
             onClick={() => {
-              const ids = gridCells.filter((c) => !c.isWeekend && c.rec).map((c) => c.rec!.id);
+              const ids = monthCells.filter((c) => !c.isWeekend && c.rec).map((c) => c.rec!.id);
               setSelectedIds(new Set(ids));
             }}
-            className="h-7 px-2.5 rounded-md text-[11px] font-semibold border disabled:opacity-40"
+            className="h-7 px-2.5 rounded-md text-[11px] font-semibold border whitespace-nowrap shrink-0 disabled:opacity-40"
             style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
           >
             Weekdays
@@ -417,7 +514,7 @@ export function PricingCalendarView({
               const ids = visibleRecs.filter((r) => r.lifecycleState === 'NeedsReview').map((r) => r.id);
               setSelectedIds(new Set(ids));
             }}
-            className="h-7 px-2.5 rounded-md text-[11px] font-semibold border disabled:opacity-40"
+            className="h-7 px-2.5 rounded-md text-[11px] font-semibold border whitespace-nowrap shrink-0 disabled:opacity-40"
             style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
           >
             NeedsReview
@@ -428,7 +525,7 @@ export function PricingCalendarView({
             className="h-7 px-2.5 rounded-md text-[11px] font-semibold border whitespace-nowrap shrink-0 disabled:opacity-40"
             style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
           >
-            All Visible ({visibleRecs.length})
+            All Month ({visibleRecs.length})
           </button>
 
           {selectedIds.size > 0 && (
@@ -560,43 +657,55 @@ export function PricingCalendarView({
         </div>
       )}
 
-      {/* 28-Day Grid + Direct Nightly Inspector */}
+      {/* Monthly Calendar Grid + Direct Nightly Inspector */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
         <div
           className="xl:col-span-2 p-4 rounded-xl border"
           style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
         >
-          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2">
-            {gridCells.map((cell) => {
+          {/* Weekday Column Headers */}
+          <div className="grid grid-cols-7 gap-2 mb-2">
+            {WEEKDAY_HEADERS.map((wd) => (
+              <div
+                key={wd}
+                className="text-center text-[10px] font-bold uppercase tracking-wider py-1"
+                style={{ color: wd === 'Fri' || wd === 'Sat' ? 'var(--primary)' : 'var(--outline)' }}
+              >
+                {wd}
+              </div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-7 gap-2">
+            {Array.from({ length: leadingEmptyCount }).map((_, idx) => (
+              <div key={`pad-${idx}`} className="rounded-lg min-h-[76px]" />
+            ))}
+
+            {monthCells.map((cell) => {
               const r = cell.rec;
-              const isInspected = Boolean(activeRec && r?.id === activeRec.id);
+              const isInspected = Boolean(activeCell?.dateStr === cell.dateStr);
               const isBulkSelected = Boolean(r && selectedIds.has(r.id));
-              const displayRate = r ? r.approvedRate ?? r.recommendedRate : null;
+              const displayRate = r ? r.approvedRate ?? r.recommendedRate : cell.fallbackRate;
+              const baseRef = r ? r.baseRate : activeProp?.baseRate ?? 0;
               const deltaPct =
-                r && displayRate !== null && r.baseRate > 0
-                  ? Math.round(((displayRate - r.baseRate) / r.baseRate) * 100)
-                  : null;
-              const isUplift = Boolean(r && activeProp && (displayRate || 0) > activeProp.baseRate * 1.1);
+                baseRef > 0 ? Math.round(((displayRate - baseRef) / baseRef) * 100) : null;
+              const isUplift = Boolean(activeProp && displayRate > activeProp.baseRate * 1.1);
               const accent = getStateAccent(r?.lifecycleState);
 
               return (
-                <div
-                  key={cell.dateStr}
-                  className="relative group"
-                >
+                <div key={cell.dateStr} className="relative group">
                   <button
                     type="button"
-                    disabled={!r}
-                    onClick={(e) => r && handleTileClick(r, e.shiftKey)}
-                    className="w-full p-2.5 rounded-lg border text-left transition-all disabled:opacity-55 focus-visible:outline-2"
+                    onClick={(e) => handleTileClick(cell, e.shiftKey)}
+                    className="w-full min-h-[76px] p-2.5 rounded-lg border text-left transition-all focus-visible:outline-2"
                     style={{
-                      backgroundColor: !r
-                        ? 'var(--surface-container)'
-                        : isBulkSelected
+                      backgroundColor: isBulkSelected
                         ? 'var(--secondary-fixed)'
-                        : isUplift
+                        : isUplift && r
                         ? 'var(--tertiary-fixed)'
-                        : 'var(--surface-container-low)',
+                        : r
+                        ? 'var(--surface-container-low)'
+                        : 'var(--surface-container)',
                       borderColor: isBulkSelected
                         ? 'var(--secondary-container)'
                         : isInspected
@@ -604,21 +713,24 @@ export function PricingCalendarView({
                         : cell.holiday
                         ? 'var(--warning)'
                         : 'var(--card-border)',
-                      borderLeftWidth: r ? '3px' : '1px',
-                      borderLeftColor: r ? accent.border : 'var(--card-border)',
+                      borderLeftWidth: '3px',
+                      borderLeftColor: accent.border,
                       boxShadow: isInspected ? 'var(--glow-primary)' : undefined,
                     }}
                   >
                     <div className="flex items-center justify-between text-[10px]" style={{ color: 'var(--outline)' }}>
-                      <span className="font-bold tnum">{cell.label}</span>
-                      <span className={cell.isWeekend ? 'font-bold' : ''} style={cell.isWeekend ? { color: 'var(--primary)' } : undefined}>
+                      <span className="font-bold tnum">{cell.dayNum}</span>
+                      <span
+                        className={cell.isWeekend ? 'font-bold' : ''}
+                        style={cell.isWeekend ? { color: 'var(--primary)' } : undefined}
+                      >
                         {cell.dow}
                       </span>
                     </div>
 
                     <div className="flex items-baseline justify-between gap-1 mt-1">
                       <span className="text-base font-bold font-mono tnum" style={{ color: 'var(--primary)' }}>
-                        {displayRate !== null ? `£${displayRate}` : 'Booked'}
+                        £{displayRate}
                       </span>
                       {deltaPct !== null && (
                         <span
@@ -632,10 +744,15 @@ export function PricingCalendarView({
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between gap-1 mt-1 text-[10px] truncate" style={{ color: 'var(--on-surface-variant)' }}>
+                    <div
+                      className="flex items-center justify-between gap-1 mt-1 text-[10px] truncate"
+                      style={{ color: 'var(--on-surface-variant)' }}
+                    >
                       <span className="inline-flex items-center gap-1 truncate">
                         <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: accent.dot }} />
-                        <span className="truncate">{cell.holiday || (r ? `${r.minStay}n · ${accent.label}` : 'Unavailable')}</span>
+                        <span className="truncate">
+                          {cell.holiday || (r ? `${r.minStay}n · ${accent.label}` : 'Base Policy')}
+                        </span>
                       </span>
                     </div>
                   </button>
@@ -839,9 +956,39 @@ export function PricingCalendarView({
                 )}
               </div>
             </>
+          ) : activeCell ? (
+            <div className="space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-[10px] font-bold uppercase tracking-wider flex items-center gap-1" style={{ color: 'var(--tertiary-fixed-dim)' }}>
+                    <Calendar className="w-3 h-3" />
+                    <span>Nightly Rate Preview</span>
+                  </div>
+                  <h3 className="text-base font-bold mt-0.5 tnum">{activeCell.dateStr}</h3>
+                  <div className="text-xs tnum" style={{ color: 'var(--outline)' }}>
+                    Base £{activeProp?.baseRate ?? 0} · {activeCell.isWeekend ? 'Weekend policy' : 'Weekday policy'}
+                  </div>
+                </div>
+                <span
+                  className="px-2 py-0.5 rounded-full text-[10px] font-bold border"
+                  style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)', color: 'var(--on-surface-variant)' }}
+                >
+                  Base Policy
+                </span>
+              </div>
+              <div
+                className="p-3 rounded-lg border text-sm font-mono font-bold tnum"
+                style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)', color: 'var(--primary)' }}
+              >
+                Suggested Rate: £{activeCell.fallbackRate}
+              </div>
+              <p className="text-xs" style={{ color: 'var(--on-surface-variant)' }}>
+                Calculated from property base rate &amp; policy multiplier. Run <strong>Re-Pricing Engine</strong> to generate full ML &amp; demand-factor recommendations for this date.
+              </p>
+            </div>
           ) : (
             <p className="text-xs" style={{ color: 'var(--on-surface-variant)' }}>
-              No generated recommendations found for this property yet. Click <strong>Run Re-Pricing Engine</strong> above.
+              Select a date to inspect or adjust its nightly rate.
             </p>
           )}
         </div>

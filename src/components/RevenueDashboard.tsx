@@ -1060,7 +1060,7 @@ export function RevenueDashboard() {
               <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
-                    ['calendar', 'Interactive 28-Day Yield Calendar'],
+                    ['calendar', 'Monthly Yield Calendar'],
                     ['queue', 'Nightly Queue & Factor Breakdown'],
                   ] as const
                 ).map(([id, label]) => (

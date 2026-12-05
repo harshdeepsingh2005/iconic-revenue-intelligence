@@ -27,7 +27,13 @@ export async function GET(req: NextRequest) {
       getPortfolioAnalytics(orgId),
       isGlobalEmergencyPauseActive(orgId),
       db.pricingRun.findFirst({ where: { organisationId: orgId }, orderBy: { startedAt: 'desc' } }),
-      db.systemConfig.findUnique({ where: { key: 'lastBackfillAt' } }),
+      db.$queryRaw<Array<{ value: unknown }>>`SELECT value FROM SystemConfig WHERE key = 'lastBackfillAt' LIMIT 1`
+        .then((rows) => {
+          const v = rows[0]?.value;
+          if (!v) return null;
+          return { value: v instanceof Date ? v.toISOString() : String(v) };
+        })
+        .catch(() => null),
       db.pricingRecommendation.groupBy({
         by: ['lifecycleState'],
         where: { property: { organisationId: orgId } },

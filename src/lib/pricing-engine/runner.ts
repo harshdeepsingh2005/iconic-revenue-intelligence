@@ -109,17 +109,13 @@ export async function runPricingEngine(options?: {
           select: { propertyId: true, startDate: true, endDate: true },
         }),
         getPortfolioAnalytics(organisationId),
-        db.systemConfig.findFirst({
-          where: {
-            key: {
-              in:
-                organisationId === 'org_iconic_spaces'
-                  ? [`lastBackfillAt:${organisationId}`, 'lastBackfillAt']
-                  : [`lastBackfillAt:${organisationId}`],
-            },
-          },
-          orderBy: { updatedAt: 'desc' },
-        }),
+        db.$queryRaw<Array<{ value: unknown }>>`SELECT value FROM SystemConfig WHERE key IN (${`lastBackfillAt:${organisationId}`}, 'lastBackfillAt') ORDER BY updatedAt DESC LIMIT 1`
+          .then((rows) => {
+            const v = rows[0]?.value;
+            if (!v) return null;
+            return { value: v instanceof Date ? v.toISOString() : String(v) };
+          })
+          .catch(() => null),
         loadActiveMlSuite(organisationId),
         db.eventImpactEstimate.findUnique({
           where: {

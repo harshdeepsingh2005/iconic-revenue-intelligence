@@ -66,7 +66,9 @@ export async function GET(req: NextRequest) {
         _count: { _all: true },
       }),
       db.trainingDataset.findMany({ where: { organisationId: orgId }, orderBy: { createdAt: 'desc' }, take: 10 }),
-      refreshIntegrationConfigsSnapshot(orgId),
+      refreshIntegrationConfigsSnapshot(orgId).catch(() =>
+        db.integrationConfig.findMany({ where: { organisationId: orgId }, orderBy: { category: 'asc' } })
+      ),
       db.competitorObservation.count({ where: { organisationId: orgId } }),
       db.forecastRun.count({ where: { organisationId: orgId } }),
     ]);

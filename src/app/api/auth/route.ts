@@ -127,7 +127,11 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Account role invalid' }, { status: 403 });
     }
 
-    await db.user.update({ where: { id: user.id }, data: { lastActiveAt: new Date() } });
+    try {
+      await db.user.update({ where: { id: user.id }, data: { lastActiveAt: new Date() } });
+    } catch {
+      // Non-critical telemetry update must not block operator login
+    }
     const token = signSessionToken({
       userId: user.id,
       email: user.email,

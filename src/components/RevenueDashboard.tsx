@@ -298,6 +298,9 @@ export function RevenueDashboard() {
     if (ovRes.status === 401 || recRes.status === 401) {
       setAuthRequired(true);
       setOverview(null);
+      if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+        window.location.replace('/login');
+      }
       return;
     }
     setAuthRequired(false);

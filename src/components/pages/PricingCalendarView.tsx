@@ -81,6 +81,8 @@ function getStateAccent(state?: string): { border: string; dot: string; label: s
       return { border: 'var(--error)', dot: 'var(--error)', label: state };
     case 'NeedsReview':
       return { border: 'var(--warning)', dot: 'var(--warning)', label: 'Review' };
+    case 'Booked':
+      return { border: 'var(--tertiary-fixed-dim)', dot: 'var(--outline)', label: 'Booked · AI' };
     default:
       return { border: 'var(--card-border)', dot: 'var(--outline)', label: 'Policy' };
   }

@@ -323,23 +323,32 @@ export function RevenueDashboard() {
 
   const handleRunEngine = async () => {
     const allProps = overview?.properties || [];
-    const chunks: string[][] =
+    const propList: string[][] =
       selectedPropertyId !== 'ALL'
         ? [[selectedPropertyId]]
         : allProps.length > 0
         ? allProps.map((p) => [p.id])
         : [[]];
 
+    // Split 60-day horizon into two 30-day passes per property so GBDT evaluation stays under 10ms CPU
+    const passes: Array<{ propIds: string[]; propName: string; startOffsetDays: number; horizonDays: number }> = [];
+    for (let i = 0; i < propList.length; i++) {
+      const propName =
+        selectedPropertyId !== 'ALL'
+          ? allProps.find((p) => p.id === selectedPropertyId)?.name || 'Property'
+          : allProps[i]?.name || `Property ${i + 1}`;
+      passes.push({ propIds: propList[i], propName, startOffsetDays: 0, horizonDays: 30 });
+      passes.push({ propIds: propList[i], propName, startOffsetDays: 30, horizonDays: 30 });
+    }
+
     setBusyMessage('Running pricing engine & ML shadow models (60-day horizon)...');
     try {
       let totalRecs = 0;
-      let totalProps = 0;
-      for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i];
-        if (chunks.length > 1) {
-          const propName = allProps[i]?.name || `${i + 1}`;
+      for (let i = 0; i < passes.length; i++) {
+        const pass = passes[i];
+        if (passes.length > 1) {
           setBusyMessage(
-            `Pricing ${propName} (${i + 1}/${allProps.length}, 60-day horizon)...`
+            `Pricing ${pass.propName} · Days ${pass.startOffsetDays + 1}–${pass.startOffsetDays + pass.horizonDays} (${i + 1}/${passes.length})...`
           );
         }
         const runChunk = async () => {
@@ -347,11 +356,12 @@ export function RevenueDashboard() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              horizonDays: 60,
-              ...(chunk.length === 1
-                ? { propertyId: chunk[0] }
-                : chunk.length > 1
-                ? { propertyIds: chunk }
+              horizonDays: pass.horizonDays,
+              startOffsetDays: pass.startOffsetDays,
+              ...(pass.propIds.length === 1
+                ? { propertyId: pass.propIds[0] }
+                : pass.propIds.length > 1
+                ? { propertyIds: pass.propIds }
                 : {}),
             }),
           });
@@ -392,11 +402,10 @@ export function RevenueDashboard() {
           throw new Error(json.error || `Run failed (HTTP ${res?.status ?? 503})`);
         }
         totalRecs += json.data?.recommendationCount ?? 0;
-        totalProps += json.data?.propertyCount ?? chunk.length;
       }
       notify(
         'ok',
-        `Generated ${totalRecs} recommendations across ${totalProps} properties (60-day horizon).`
+        `Generated ${totalRecs} recommendations across ${propList.length} ${propList.length === 1 ? 'property' : 'properties'} (60-day horizon).`
       );
       await loadData();
     } catch (e) {

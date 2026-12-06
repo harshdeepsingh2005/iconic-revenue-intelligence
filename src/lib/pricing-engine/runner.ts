@@ -45,15 +45,18 @@ export async function runPricingEngine(options?: {
   propertyId?: string;
   propertyIds?: string[];
   horizonDays?: number;
+  startOffsetDays?: number;
   actor?: string;
   organisationId?: string;
 }) {
   const organisationId = options?.organisationId || 'org_iconic_spaces';
+  const startOffset = Math.min(90, Math.max(0, options?.startOffsetDays ?? 0));
   const horizonDays = Math.min(90, Math.max(1, options?.horizonDays ?? 60));
   const actor = options?.actor || 'system:pricing-run';
   const now = new Date();
-  const todayStr = toDateStr(now);
-  const horizonEnd = new Date(now.getTime() + horizonDays * 86400000);
+  const windowStart = new Date(now.getTime() + startOffset * 86400000);
+  const todayStr = toDateStr(windowStart);
+  const horizonEnd = new Date(now.getTime() + (startOffset + horizonDays) * 86400000);
   const scopedIds =
     options?.propertyIds && options.propertyIds.length > 0
       ? options.propertyIds
@@ -271,7 +274,7 @@ export async function runPricingEngine(options?: {
           mlSuite.occModel
       );
 
-      for (let i = 0; i < horizonDays; i++) {
+      for (let i = startOffset; i < startOffset + horizonDays; i++) {
         const stayDt = new Date(now.getTime() + i * 86400000);
         const stayDate = toDateStr(stayDt);
         const isOccupiedOrBlocked = occDates?.has(stayDate) ?? false;
@@ -339,7 +342,8 @@ export async function runPricingEngine(options?: {
           roundingStep,
           excludedDates,
           manualOverride: manualOverrides[stayDate] ?? null,
-          isOccupiedOrBlocked,
+          // Compute full dynamic rate & demand factors even on booked nights (stored as 'Booked', never published)
+          isOccupiedOrBlocked: false,
           daysUntilStay: i,
           portfolioOccupancyNext30Pct: portfolioNext30OccPct,
           propertyOccupancyNext30Pct: blendedOccPct,
@@ -358,6 +362,7 @@ export async function runPricingEngine(options?: {
             ? Math.abs(((out.recommendedRate - currentKnownRate) / currentKnownRate) * 100)
             : 0;
         const autoQualified =
+          !isOccupiedOrBlocked &&
           Boolean(policy?.autoPublishEnabled) &&
           out.dataQualityStatus === 'Valid' &&
           out.confidenceScore >= (policy?.minConfidenceThreshold ?? 0.75) &&
@@ -385,7 +390,11 @@ export async function runPricingEngine(options?: {
           explanation: out.explanation,
           confidenceScore: out.confidenceScore,
           dataQualityStatus: out.dataQualityStatus,
-          lifecycleState: autoQualified ? 'Approved' : 'NeedsReview',
+          lifecycleState: isOccupiedOrBlocked
+            ? 'Booked'
+            : autoQualified
+            ? 'Approved'
+            : 'NeedsReview',
           approvedRate: autoQualified ? out.recommendedRate : null,
           approvedBy: autoQualified ? 'policy:auto-approved' : null,
           approvedAt: autoQualified ? now : null,

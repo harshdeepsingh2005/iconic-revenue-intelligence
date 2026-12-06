@@ -50,8 +50,8 @@ export async function runPricingEngine(options?: {
   organisationId?: string;
 }) {
   const organisationId = options?.organisationId || 'org_iconic_spaces';
-  const startOffset = Math.min(90, Math.max(0, options?.startOffsetDays ?? 0));
-  const horizonDays = Math.min(90, Math.max(1, options?.horizonDays ?? 60));
+  const startOffset = Math.min(150, Math.max(0, options?.startOffsetDays ?? 0));
+  const horizonDays = Math.min(150, Math.max(1, options?.horizonDays ?? 120));
   const actor = options?.actor || 'system:pricing-run';
   const now = new Date();
   const windowStart = new Date(now.getTime() + startOffset * 86400000);
@@ -160,13 +160,20 @@ export async function runPricingEngine(options?: {
     const holidayMap = new Map(holidays.map((h) => [h.date, h.title]));
     const localEventByCityDate = new Map<string, { name: string; multiplier: number }>();
     for (const ev of localEvents) {
-      const cityKey = (ev.city || 'Cardiff').toLowerCase();
+      const cityKey = (ev.city || 'all').toLowerCase();
       let dates: string[] = [];
       try {
         dates = JSON.parse(ev.affectedNightsJson || '[]') as string[];
       } catch {}
       if (dates.length === 0) dates = [toDateStr(ev.startAt)];
-      const mult = ev.ticketSignal === 'SoldOut' ? 1.18 : 1.0 + Math.min(0.14, ev.sourceConfidence * 0.12);
+      const mult =
+        ev.ticketSignal === 'SoldOut'
+          ? 1.18
+          : ev.ticketSignal === 'High'
+          ? 1.14
+          : ev.ticketSignal === 'Medium'
+          ? 1.09
+          : 1.0 + Math.min(0.14, ev.sourceConfidence * 0.12);
       for (const ds of dates) {
         const key = `${cityKey}::${ds}`;
         const existing = localEventByCityDate.get(key);
@@ -280,7 +287,14 @@ export async function runPricingEngine(options?: {
         const isOccupiedOrBlocked = occDates?.has(stayDate) ?? false;
         const currentKnownRate = knownRateMap.get(`${property.id}::${stayDate}`) ?? null;
         const holidayTitle = holidayMap.get(stayDate) ?? null;
-        const localEv = localEventByCityDate.get(`${cityKey}::${stayDate}`) ?? null;
+        const cityEv = localEventByCityDate.get(`${cityKey}::${stayDate}`) ?? null;
+        const allEv = localEventByCityDate.get(`all::${stayDate}`) ?? null;
+        const localEv =
+          cityEv && allEv
+            ? cityEv.multiplier >= allEv.multiplier
+              ? cityEv
+              : allEv
+            : cityEv || allEv;
         const eventLiftPct =
           (holidayTitle || localEv) && holidayImpact
             ? holidayImpact.recommendedMaxUpliftPct

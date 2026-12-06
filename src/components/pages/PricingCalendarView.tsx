@@ -46,6 +46,7 @@ export interface CalendarProperty {
   name: string;
   baseRate: number;
   code: string;
+  city?: string | null;
   beds24Mapped?: boolean;
   policy?: {
     minFloorRate: number;
@@ -55,6 +56,16 @@ export interface CalendarProperty {
     isCalibrated: boolean;
     autoPublishEnabled: boolean;
   } | null;
+}
+
+export interface CalendarLocalEvent {
+  id: string;
+  name: string;
+  city: string | null;
+  category: string;
+  affectedNightsJson: string | null;
+  ticketSignal: string;
+  source: string;
 }
 
 type BulkMode = 'fixed' | 'pct_delta' | 'gbp_delta';
@@ -120,12 +131,15 @@ export function PricingCalendarView({
   onSelectProperty,
   recommendations,
   holidays,
+  localEvents = [],
   onApproveIds,
   onEditApprove,
   onBulkEditApprove,
   onReject,
   onBulkReject,
   onPushApproved,
+  onAddFestival,
+  onDeleteFestival,
   busy,
 }: {
   properties: CalendarProperty[];
@@ -133,12 +147,21 @@ export function PricingCalendarView({
   onSelectProperty: (id: string) => void;
   recommendations: CalendarRec[];
   holidays: Array<{ date: string; title: string }>;
+  localEvents?: CalendarLocalEvent[];
   onApproveIds: (ids: string[]) => void;
   onEditApprove: (id: string, rate: number, reason?: string) => void;
   onBulkEditApprove: (ids: string[], mode: BulkMode, value: number, reason?: string) => void;
   onReject: (id: string, reason: string) => void;
   onBulkReject: (ids: string[], reason: string) => void;
   onPushApproved: (ids: string[]) => void;
+  onAddFestival?: (payload: {
+    name: string;
+    startDate: string;
+    endDate: string;
+    city: 'Cardiff' | 'London' | 'All';
+    ticketSignal: 'Medium' | 'High' | 'SoldOut';
+  }) => Promise<void>;
+  onDeleteFestival?: (id: string) => Promise<void>;
   busy: boolean;
 }) {
   const activeProp =
@@ -162,6 +185,14 @@ export function PricingCalendarView({
   const [anchorDate, setAnchorDate] = useState<string | null>(null);
   const [bulkMode, setBulkMode] = useState<BulkMode>('pct_delta');
   const [bulkValue, setBulkValue] = useState<string>('10');
+
+  // Manual festival / event feed state
+  const [showFestivalForm, setShowFestivalForm] = useState(false);
+  const [festName, setFestName] = useState('');
+  const [festStart, setFestStart] = useState(now.toISOString().slice(0, 10));
+  const [festEnd, setFestEnd] = useState(now.toISOString().slice(0, 10));
+  const [festCity, setFestCity] = useState<'Cardiff' | 'London' | 'All'>('Cardiff');
+  const [festSignal, setFestSignal] = useState<'Medium' | 'High' | 'SoldOut'>('High');
 
   // Load full per-property recommendations so switching properties shows the entire month
   useEffect(() => {
@@ -187,7 +218,22 @@ export function PricingCalendarView({
     };
   }, [activeProp?.id, recommendations]);
 
-  const holidayMap = useMemo(() => new Map(holidays.map((h) => [h.date, h.title])), [holidays]);
+  const holidayMap = useMemo(() => {
+    const m = new Map(holidays.map((h) => [h.date, h.title]));
+    const propCity = (activeProp?.city || 'Cardiff').toLowerCase();
+    for (const ev of localEvents) {
+      const evCity = (ev.city || 'all').toLowerCase();
+      if (evCity !== 'all' && !propCity.includes(evCity) && !evCity.includes(propCity)) continue;
+      let dates: string[] = [];
+      try {
+        dates = JSON.parse(ev.affectedNightsJson || '[]') as string[];
+      } catch {}
+      for (const ds of dates) {
+        if (!m.has(ds)) m.set(ds, ev.name);
+      }
+    }
+    return m;
+  }, [holidays, localEvents, activeProp?.city]);
 
   const propRecs = useMemo(() => {
     if (!activeProp) return [];
@@ -446,6 +492,21 @@ export function PricingCalendarView({
           <span className="text-[11px] tnum mr-1" style={{ color: 'var(--outline)' }}>
             {pendingPropIds.length} review · {approvedPropIds.length} ready · {verifiedPropCount} verified
           </span>
+          {onAddFestival && (
+            <button
+              type="button"
+              onClick={() => setShowFestivalForm((v) => !v)}
+              className="h-8 px-3 rounded-lg text-xs font-semibold border inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              style={{
+                backgroundColor: showFestivalForm ? 'var(--warning-bg)' : 'var(--surface-container-low)',
+                borderColor: showFestivalForm ? 'var(--warning)' : 'var(--card-border)',
+                color: showFestivalForm ? 'var(--warning)' : 'var(--primary)',
+              }}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>+ Add Festival / Event</span>
+            </button>
+          )}
           <button
             disabled={pendingPropIds.length === 0 || busy}
             onClick={() => onApproveIds(pendingPropIds)}
@@ -466,6 +527,136 @@ export function PricingCalendarView({
           </button>
         </div>
       </div>
+
+      {/* Manual Festival / Event Feed Drawer */}
+      {showFestivalForm && onAddFestival && (
+        <div
+          className="p-3.5 rounded-xl border space-y-3"
+          style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--warning)' }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold" style={{ color: 'var(--primary)' }}>
+                Manual Festival / Event Feed (Live Pricing Uplift)
+              </div>
+              <div className="text-[11px]" style={{ color: 'var(--on-surface-variant)' }}>
+                Add a festival, concert, or match. Saving automatically re-prices the 4-month calendar so you can approve &amp; push to PMS.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowFestivalForm(false)}
+              className="text-xs px-2 py-1 rounded border"
+              style={{ borderColor: 'var(--card-border)' }}
+            >
+              Close
+            </button>
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!festName.trim()) return;
+              void onAddFestival({
+                name: festName.trim(),
+                startDate: festStart,
+                endDate: festEnd >= festStart ? festEnd : festStart,
+                city: festCity,
+                ticketSignal: festSignal,
+              }).then(() => {
+                setFestName('');
+              });
+            }}
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2"
+          >
+            <input
+              required
+              placeholder="Festival / Event name"
+              value={festName}
+              onChange={(e) => setFestName(e.target.value)}
+              className="lg:col-span-2 h-8 px-2.5 rounded-lg border text-xs"
+              style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+            />
+            <input
+              type="date"
+              aria-label="Festival start date"
+              value={festStart}
+              onChange={(e) => {
+                setFestStart(e.target.value);
+                if (festEnd < e.target.value) setFestEnd(e.target.value);
+              }}
+              className="h-8 px-2 rounded-lg border text-xs tnum"
+              style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+            />
+            <input
+              type="date"
+              aria-label="Festival end date"
+              value={festEnd}
+              onChange={(e) => setFestEnd(e.target.value)}
+              className="h-8 px-2 rounded-lg border text-xs tnum"
+              style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+            />
+            <div className="flex gap-1.5">
+              <select
+                aria-label="Festival city"
+                value={festCity}
+                onChange={(e) => setFestCity(e.target.value as 'Cardiff' | 'London' | 'All')}
+                className="flex-1 h-8 px-2 rounded-lg border text-xs"
+                style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+              >
+                <option value="Cardiff">Cardiff</option>
+                <option value="London">London</option>
+                <option value="All">All Cities</option>
+              </select>
+              <select
+                aria-label="Festival demand uplift"
+                value={festSignal}
+                onChange={(e) => setFestSignal(e.target.value as 'Medium' | 'High' | 'SoldOut')}
+                className="flex-1 h-8 px-2 rounded-lg border text-xs"
+                style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+              >
+                <option value="Medium">+9% Med</option>
+                <option value="High">+14% High</option>
+                <option value="SoldOut">+18% Peak</option>
+              </select>
+            </div>
+            <button
+              type="submit"
+              disabled={busy || !festName.trim()}
+              className="h-8 px-3 rounded-lg text-xs font-bold whitespace-nowrap disabled:opacity-40"
+              style={{ backgroundColor: 'var(--secondary-container)', color: 'var(--on-secondary)' }}
+            >
+              Save &amp; Re-Price
+            </button>
+          </form>
+          {localEvents.filter((e) => e.source === 'manual_festival').length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {localEvents
+                .filter((e) => e.source === 'manual_festival')
+                .map((ev) => (
+                  <span
+                    key={ev.id}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold border"
+                    style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+                  >
+                    <span>{ev.name} ({ev.city || 'All'} · {ev.ticketSignal})</span>
+                    {onDeleteFestival && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void onDeleteFestival(ev.id)}
+                        className="hover:opacity-70"
+                        style={{ color: 'var(--error)' }}
+                        title="Remove festival"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </span>
+                ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Quick Bulk Selector Strip + Visual Legend */}
       <div

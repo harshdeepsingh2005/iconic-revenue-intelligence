@@ -23,6 +23,7 @@ export async function GET(req: NextRequest) {
       auditEvents,
       propertiesWithPolicy,
       holidays,
+      localEvents,
       latestForecast,
       modelCounts,
     ] = await Promise.all([
@@ -58,6 +59,11 @@ export async function GET(req: NextRequest) {
         orderBy: { name: 'asc' },
       }),
       db.ukBankHoliday.findMany({ orderBy: { date: 'asc' } }),
+      db.localEvent.findMany({
+        where: { source: { not: 'uk_bank_holiday' } },
+        orderBy: { startAt: 'asc' },
+        take: 100,
+      }),
       db.forecastRun.findFirst({
         where: { organisationId: orgId },
         orderBy: { generatedAt: 'desc' },
@@ -120,6 +126,7 @@ export async function GET(req: NextRequest) {
         jobs,
         auditEvents,
         holidays,
+        localEvents,
         mlSummary: {
           activeModels: modelStatusCounts['Active'] ?? 0,
           shadowModels: modelStatusCounts['Shadow'] ?? 0,

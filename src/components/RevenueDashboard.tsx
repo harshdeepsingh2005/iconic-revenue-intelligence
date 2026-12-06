@@ -33,7 +33,7 @@ import {
   WaterfallDeltaBar,
 } from './StatusBadge';
 import { PropertiesView } from './pages/PropertiesView';
-import { PricingCalendarView } from './pages/PricingCalendarView';
+import { CalendarLocalEvent, PricingCalendarView } from './pages/PricingCalendarView';
 import { RuleSimulatorPanel } from './pages/RuleSimulatorPanel';
 import {
   CompetitorAnalysisView,
@@ -194,6 +194,7 @@ interface OverviewPayload {
     createdAt: string;
   }>;
   holidays: Array<{ date: string; title: string }>;
+  localEvents?: CalendarLocalEvent[];
   mlSummary?: ExecutiveMlSummary;
 }
 
@@ -330,18 +331,19 @@ export function RevenueDashboard() {
         ? allProps.map((p) => [p.id])
         : [[]];
 
-    // Split 60-day horizon into two 30-day passes per property so GBDT evaluation stays under 10ms CPU
+    // Split 120-day (4-month) horizon into four 30-day passes per property so GBDT evaluation stays under 10ms CPU
     const passes: Array<{ propIds: string[]; propName: string; startOffsetDays: number; horizonDays: number }> = [];
     for (let i = 0; i < propList.length; i++) {
       const propName =
         selectedPropertyId !== 'ALL'
           ? allProps.find((p) => p.id === selectedPropertyId)?.name || 'Property'
           : allProps[i]?.name || `Property ${i + 1}`;
-      passes.push({ propIds: propList[i], propName, startOffsetDays: 0, horizonDays: 30 });
-      passes.push({ propIds: propList[i], propName, startOffsetDays: 30, horizonDays: 30 });
+      for (const startOffsetDays of [0, 30, 60, 90]) {
+        passes.push({ propIds: propList[i], propName, startOffsetDays, horizonDays: 30 });
+      }
     }
 
-    setBusyMessage('Running pricing engine & ML shadow models (60-day horizon)...');
+    setBusyMessage('Running pricing engine & ML shadow models (120-day / 4-month horizon)...');
     try {
       let totalRecs = 0;
       for (let i = 0; i < passes.length; i++) {
@@ -405,7 +407,7 @@ export function RevenueDashboard() {
       }
       notify(
         'ok',
-        `Generated ${totalRecs} recommendations across ${propList.length} ${propList.length === 1 ? 'property' : 'properties'} (60-day horizon).`
+        `Generated ${totalRecs} recommendations across ${propList.length} ${propList.length === 1 ? 'property' : 'properties'} (120-day / 4-month horizon).`
       );
       await loadData();
     } catch (e) {
@@ -1166,6 +1168,59 @@ export function RevenueDashboard() {
                   onSelectProperty={(pid) => setSelectedPropertyId(pid)}
                   recommendations={recommendations}
                   holidays={overview.holidays}
+                  localEvents={overview.localEvents || []}
+                  onAddFestival={async (payload) => {
+                    setBusyMessage(`Saving "${payload.name}" & re-pricing 4-month calendar...`);
+                    try {
+                      const evRes = await fetch('/api/events', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload),
+                      });
+                      const evJson = await safeJson<{ success?: boolean; error?: string }>(evRes);
+                      if (!evRes.ok || !evJson.success) {
+                        throw new Error(evJson.error || `Failed to save festival (HTTP ${evRes.status})`);
+                      }
+                      const targetPropId = calendarProperty?.id || overview.properties[0]?.id;
+                      if (targetPropId) {
+                        for (const startOffsetDays of [0, 30, 60, 90]) {
+                          await fetch('/api/pricing/run', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              propertyId: targetPropId,
+                              startOffsetDays,
+                              horizonDays: 30,
+                            }),
+                          });
+                        }
+                      }
+                      notify('ok', `Saved "${payload.name}" and updated 4-month pricing.`);
+                      await loadData();
+                    } catch (e) {
+                      notify('err', e instanceof Error ? e.message : 'Failed to save festival');
+                    } finally {
+                      setBusyMessage(null);
+                    }
+                  }}
+                  onDeleteFestival={async (id) => {
+                    setBusyMessage('Removing festival...');
+                    try {
+                      const delRes = await fetch(`/api/events?id=${encodeURIComponent(id)}`, {
+                        method: 'DELETE',
+                      });
+                      const delJson = await safeJson<{ success?: boolean; error?: string }>(delRes);
+                      if (!delRes.ok || !delJson.success) {
+                        throw new Error(delJson.error || 'Failed to delete festival');
+                      }
+                      notify('ok', 'Festival removed.');
+                      await loadData();
+                    } catch (e) {
+                      notify('err', e instanceof Error ? e.message : 'Failed to remove festival');
+                    } finally {
+                      setBusyMessage(null);
+                    }
+                  }}
                   onApproveIds={(ids) =>
                     void handleAction({ action: 'approve', ids }, `Approved ${ids.length} recommendations.`)
                   }

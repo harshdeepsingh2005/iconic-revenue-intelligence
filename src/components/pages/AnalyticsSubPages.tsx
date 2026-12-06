@@ -37,6 +37,15 @@ export interface AnalyticsData {
 const formatGbp = (n: number) =>
   new Intl.NumberFormat('en-GB', { style: 'currency', currency: 'GBP', maximumFractionDigits: 0 }).format(n);
 
+async function safeJson<T = Record<string, unknown>>(res: Response): Promise<T> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`Server returned HTTP ${res.status} (non-JSON response)`);
+  }
+}
+
 export function MarketIntelligenceView({
   analytics,
   holidays,
@@ -56,7 +65,8 @@ export function MarketIntelligenceView({
   }>;
 }) {
   const maxDowAdr = Math.max(...analytics.byDayOfWeek.map((d) => d.adr), 1);
-  const { data: mlData } = useMlWorkspaceData();
+  const mlState = useMlWorkspaceData();
+  const { data: mlData } = mlState;
 
   const submarkets = useMemo(() => {
     const groups = new Map<string, MatrixPropertyRow[]>();
@@ -256,7 +266,7 @@ export function MarketIntelligenceView({
         attractions={mlData?.attractions || []}
       />
 
-      <LiveDemandIntelligenceSection />
+      <LiveDemandIntelligenceSection sharedState={mlState} />
     </div>
   );
 }
@@ -304,7 +314,7 @@ export function CompetitorAnalysisView({
     setCompLoading(true);
     try {
       const res = await fetch('/api/competitors', { cache: 'no-store' });
-      const json = (await res.json()) as { success?: boolean; data?: CompetitorComparisonRow[]; error?: string };
+      const json = await safeJson<{ success?: boolean; data?: CompetitorComparisonRow[]; error?: string }>(res);
       if (json.success && json.data) {
         setCompRows(json.data);
         setCompError(null);
@@ -340,7 +350,7 @@ export function CompetitorAnalysisView({
           source: compSource,
         }),
       });
-      const json = (await res.json()) as { success?: boolean; error?: string };
+      const json = await safeJson<{ success?: boolean; error?: string }>(res);
       if (!json.success) {
         setCompError(json.error || 'Failed to save competitor rate');
       } else {
@@ -348,6 +358,8 @@ export function CompetitorAnalysisView({
         setCompRate('');
         await loadCompetitors();
       }
+    } catch (err) {
+      setCompError(err instanceof Error ? err.message : 'Failed to save competitor rate');
     } finally {
       setCompBusy(false);
     }
@@ -541,7 +553,16 @@ export function CompetitorAnalysisView({
                       {c.variancePct != null ? `${c.variancePct >= 0 ? '+' : ''}${c.variancePct}%` : '—'}
                     </td>
                     <td className="p-3 text-[11px]" style={{ color: 'var(--on-surface-variant)' }}>{c.source}</td>
-                    <td className="p-3 text-right">
+                    <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
+                      {c.propertyId && onInspectProperty && (
+                        <button
+                          onClick={() => onInspectProperty(c.propertyId!)}
+                          className="px-2 py-0.5 rounded border text-[11px] font-semibold"
+                          style={{ borderColor: 'var(--card-border)', color: 'var(--secondary)' }}
+                        >
+                          Calendar
+                        </button>
+                      )}
                       <button
                         disabled={compBusy}
                         onClick={() => void handleDeleteCompetitor(c.id)}
@@ -656,7 +677,7 @@ export function CompetitorAnalysisView({
                           className="px-2.5 py-1 rounded border text-[11px] font-semibold"
                           style={{ borderColor: 'var(--card-border)' }}
                         >
-                          Review Strategy
+                          Open Calendar
                         </button>
                       )}
                     </td>

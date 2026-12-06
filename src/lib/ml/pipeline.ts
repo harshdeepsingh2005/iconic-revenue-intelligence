@@ -156,9 +156,20 @@ export interface TrainedMlSuite {
   versionTag: string;
 }
 
+const ML_SUITE_CACHE = new Map<string, { expiresAt: number; suite: TrainedMlSuite }>();
+
+export function invalidateMlSuiteCache(organisationId?: string) {
+  if (organisationId) ML_SUITE_CACHE.delete(organisationId);
+  else ML_SUITE_CACHE.clear();
+}
+
 export async function loadActiveMlSuite(organisationId: string): Promise<TrainedMlSuite> {
   if (!organisationId || !organisationId.trim()) {
     throw new Error('loadActiveMlSuite requires a valid organisationId.');
+  }
+  const cached = ML_SUITE_CACHE.get(organisationId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.suite;
   }
   const models = await db.modelVersion.findMany({
     where: { organisationId, deploymentStatus: { in: ['Active', 'Shadow'] } },
@@ -201,7 +212,7 @@ export async function loadActiveMlSuite(organisationId: string): Promise<Trained
     } catch {}
   }
 
-  return {
+  const suite: TrainedMlSuite = {
     adrModel: legacyPick<RidgeModelArtifact>(adrModels, 'RidgeRegression'),
     cancelModel: legacyPick<LogisticModelArtifact>(cancelModels, 'LogisticRegression'),
     occModel: legacyPick<LogisticModelArtifact>(occModels, 'LogisticRegression'),
@@ -212,6 +223,8 @@ export async function loadActiveMlSuite(organisationId: string): Promise<Trained
     versionTag:
       adrModels[0]?.version || cancelModels[0]?.version || occModels[0]?.version || 'none',
   };
+  ML_SUITE_CACHE.set(organisationId, { expiresAt: Date.now() + 60_000, suite });
+  return suite;
 }
 
 function ensemblePredict(
@@ -1117,6 +1130,7 @@ export async function trainAndBacktestAllModels(options?: {
   const nonHolidayLocalEvents = await db.localEvent.count({
     where: { source: { not: 'uk_bank_holiday' } },
   });
+  invalidateMlSuiteCache(organisationId);
 
   return {
     versionStamp,
@@ -1203,6 +1217,7 @@ export async function promoteModelVersion(
       },
     });
 
+    invalidateMlSuiteCache(organisationId);
     return promoted;
   });
 }
@@ -1262,6 +1277,7 @@ export async function rollbackModelVersion(
       },
     });
 
+    invalidateMlSuiteCache(organisationId);
     return { rolled, restoredId };
   });
 }

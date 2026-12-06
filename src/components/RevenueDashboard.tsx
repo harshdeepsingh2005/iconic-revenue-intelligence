@@ -1505,7 +1505,7 @@ export function RevenueDashboard() {
                   analytics={a}
                   onInspectProperty={(pid) => {
                     setSelectedPropertyId(pid);
-                    setCmdTab('queue');
+                    setCmdTab('calendar');
                     setActiveNav('pricing-command');
                   }}
                 />

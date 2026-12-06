@@ -556,7 +556,13 @@ export function WorkspaceSettingsView({
           autoPublishEnabled: orgAutoPublish,
         }),
       });
-      const json = (await res.json()) as { success?: boolean; error?: string };
+      const text = await res.text();
+      let json: { success?: boolean; error?: string };
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new Error(`Server returned HTTP ${res.status}`);
+      }
       if (!json.success) {
         setOrgMsg({ kind: 'err', text: json.error || 'Failed to save organisation settings' });
       } else {

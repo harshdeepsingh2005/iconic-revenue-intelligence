@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { db } from '@/lib/db';
 import { loadActiveMlSuite, optimiseRateConstrained } from '@/lib/ml/pipeline';
 import { calculateNightlyRecommendation, RULE_SET_VERSION } from './engine';
@@ -204,7 +205,39 @@ export async function runPricingEngine(options?: {
     }
 
     const lastIngestionAt = lastBackfill?.value ? new Date(lastBackfill.value) : now;
-    const upserts = [];
+    const upsertRows: Array<{
+      id: string;
+      runId: string;
+      propertyId: string;
+      stayDate: string;
+      currency: string;
+      baseRate: number;
+      calculatedRate: number;
+      recommendedRate: number;
+      currentKnownRate: number | null;
+      minStay: number;
+      factorSeasonality: number;
+      factorDayOfWeek: number;
+      factorOccupancy: number;
+      factorLeadTime: number;
+      factorEvent: number;
+      factorMarket: number;
+      constraintsAppliedJson: string;
+      explanation: string;
+      confidenceScore: number;
+      dataQualityStatus: string;
+      lifecycleState: string;
+      approvedRate: number | null;
+      approvedBy: string | null;
+      approvedAt: Date | null;
+      shadowModelRate: number | null;
+      mlBookingProb: number | null;
+      mlCancelProb: number | null;
+      mlExpectedRevenue: number | null;
+      mlEventImpactLiftPct: number | null;
+      mlModelVersion: string | null;
+    }> = [];
+    const shadowUpdates: ReturnType<typeof db.pricingRecommendation.update>[] = [];
 
     for (const property of properties) {
       const policy = property.policy;
@@ -274,7 +307,7 @@ export async function runPricingEngine(options?: {
         if (protectedRecSet.has(`${property.id}::${stayDate}`)) {
           // Refresh ML shadow insights without mutating approved/published rates or lifecycle state
           if (shadow) {
-            upserts.push(
+            shadowUpdates.push(
               db.pricingRecommendation.update({
                 where: { propertyId_stayDate: { propertyId: property.id, stayDate } },
                 data: {
@@ -331,81 +364,137 @@ export async function runPricingEngine(options?: {
           changePct <= (policy?.autoApproveMaxChangePct ?? 10) &&
           !manualOverrides[stayDate];
 
-        upserts.push(
-          db.pricingRecommendation.upsert({
-            where: { propertyId_stayDate: { propertyId: property.id, stayDate } },
-            create: {
-              runId: run.id,
-              propertyId: property.id,
-              stayDate,
-              currency: out.currency,
-              baseRate: out.baseRate,
-              calculatedRate: out.calculatedRate,
-              recommendedRate: out.recommendedRate,
-              currentKnownRate: out.currentKnownRate,
-              minStay: out.minStay,
-              factorSeasonality: out.factors.seasonality,
-              factorDayOfWeek: out.factors.dayOfWeek,
-              factorOccupancy: out.factors.occupancy,
-              factorLeadTime: out.factors.leadTime,
-              factorEvent: out.factors.event,
-              factorMarket: out.factors.market,
-              constraintsAppliedJson: JSON.stringify(out.constraintsApplied),
-              explanation: out.explanation,
-              confidenceScore: out.confidenceScore,
-              dataQualityStatus: out.dataQualityStatus,
-              lifecycleState: autoQualified ? 'Approved' : 'NeedsReview',
-              approvedRate: autoQualified ? out.recommendedRate : null,
-              approvedBy: autoQualified ? 'policy:auto-approved' : null,
-              approvedAt: autoQualified ? now : null,
-              shadowModelRate: shadow?.shadowRate ?? null,
-              mlBookingProb: shadow?.predictedBookingProb ?? null,
-              mlCancelProb: shadow?.predictedCancelProb ?? null,
-              mlExpectedRevenue: shadow?.expectedNetRevenue ?? null,
-              mlEventImpactLiftPct: shadow ? eventLiftPct : null,
-              mlModelVersion: shadow ? mlSuite.versionTag : null,
-            },
-            update: {
-              runId: run.id,
-              baseRate: out.baseRate,
-              calculatedRate: out.calculatedRate,
-              recommendedRate: out.recommendedRate,
-              currentKnownRate: out.currentKnownRate,
-              minStay: out.minStay,
-              factorSeasonality: out.factors.seasonality,
-              factorDayOfWeek: out.factors.dayOfWeek,
-              factorOccupancy: out.factors.occupancy,
-              factorLeadTime: out.factors.leadTime,
-              factorEvent: out.factors.event,
-              factorMarket: out.factors.market,
-              constraintsAppliedJson: JSON.stringify(out.constraintsApplied),
-              explanation: out.explanation,
-              confidenceScore: out.confidenceScore,
-              dataQualityStatus: out.dataQualityStatus,
-              // Do not clobber already-verified or manually approved future rates unless still in review
-              lifecycleState: autoQualified ? 'Approved' : 'NeedsReview',
-              shadowModelRate: shadow?.shadowRate ?? null,
-              mlBookingProb: shadow?.predictedBookingProb ?? null,
-              mlCancelProb: shadow?.predictedCancelProb ?? null,
-              mlExpectedRevenue: shadow?.expectedNetRevenue ?? null,
-              mlEventImpactLiftPct: shadow ? eventLiftPct : null,
-              mlModelVersion: shadow ? mlSuite.versionTag : null,
-            },
-          })
-        );
+        upsertRows.push({
+          id: `rec_${crypto.randomBytes(10).toString('hex')}`,
+          runId: run.id,
+          propertyId: property.id,
+          stayDate,
+          currency: out.currency,
+          baseRate: out.baseRate,
+          calculatedRate: out.calculatedRate,
+          recommendedRate: out.recommendedRate,
+          currentKnownRate: out.currentKnownRate,
+          minStay: out.minStay,
+          factorSeasonality: out.factors.seasonality,
+          factorDayOfWeek: out.factors.dayOfWeek,
+          factorOccupancy: out.factors.occupancy,
+          factorLeadTime: out.factors.leadTime,
+          factorEvent: out.factors.event,
+          factorMarket: out.factors.market,
+          constraintsAppliedJson: JSON.stringify(out.constraintsApplied),
+          explanation: out.explanation,
+          confidenceScore: out.confidenceScore,
+          dataQualityStatus: out.dataQualityStatus,
+          lifecycleState: autoQualified ? 'Approved' : 'NeedsReview',
+          approvedRate: autoQualified ? out.recommendedRate : null,
+          approvedBy: autoQualified ? 'policy:auto-approved' : null,
+          approvedAt: autoQualified ? now : null,
+          shadowModelRate: shadow?.shadowRate ?? null,
+          mlBookingProb: shadow?.predictedBookingProb ?? null,
+          mlCancelProb: shadow?.predictedCancelProb ?? null,
+          mlExpectedRevenue: shadow?.expectedNetRevenue ?? null,
+          mlEventImpactLiftPct: shadow ? eventLiftPct : null,
+          mlModelVersion: shadow ? mlSuite.versionTag : null,
+        });
       }
     }
 
-    for (let i = 0; i < upserts.length; i += 40) {
-      await db.$transaction(upserts.slice(i, i + 40));
+    // Batch multi-row SQLite/D1 INSERT..ON CONFLICT (3 rows = 96 params < 100 D1 bind limit)
+    const sqlStatements = [];
+    for (let i = 0; i < upsertRows.length; i += 3) {
+      const chunk = upsertRows.slice(i, i + 3);
+      const placeholders = chunk
+        .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .join(', ');
+      const params: unknown[] = [];
+      for (const r of chunk) {
+        params.push(
+          r.id,
+          r.runId,
+          r.propertyId,
+          r.stayDate,
+          r.currency,
+          r.baseRate,
+          r.calculatedRate,
+          r.recommendedRate,
+          r.currentKnownRate,
+          r.minStay,
+          r.factorSeasonality,
+          r.factorDayOfWeek,
+          r.factorOccupancy,
+          r.factorLeadTime,
+          r.factorEvent,
+          r.factorMarket,
+          r.constraintsAppliedJson,
+          r.explanation,
+          r.confidenceScore,
+          r.dataQualityStatus,
+          r.lifecycleState,
+          r.approvedRate,
+          r.approvedBy,
+          r.approvedAt,
+          r.shadowModelRate,
+          r.mlBookingProb,
+          r.mlCancelProb,
+          r.mlExpectedRevenue,
+          r.mlEventImpactLiftPct,
+          r.mlModelVersion,
+          now,
+          now
+        );
+      }
+      sqlStatements.push(
+        db.$executeRawUnsafe(
+          `INSERT INTO PricingRecommendation (
+            id, runId, propertyId, stayDate, currency, baseRate, calculatedRate, recommendedRate,
+            currentKnownRate, minStay, factorSeasonality, factorDayOfWeek, factorOccupancy,
+            factorLeadTime, factorEvent, factorMarket, constraintsAppliedJson, explanation,
+            confidenceScore, dataQualityStatus, lifecycleState, approvedRate, approvedBy, approvedAt,
+            shadowModelRate, mlBookingProb, mlCancelProb, mlExpectedRevenue, mlEventImpactLiftPct,
+            mlModelVersion, createdAt, updatedAt
+          ) VALUES ${placeholders}
+          ON CONFLICT(propertyId, stayDate) DO UPDATE SET
+            runId = excluded.runId,
+            baseRate = excluded.baseRate,
+            calculatedRate = excluded.calculatedRate,
+            recommendedRate = excluded.recommendedRate,
+            currentKnownRate = excluded.currentKnownRate,
+            minStay = excluded.minStay,
+            factorSeasonality = excluded.factorSeasonality,
+            factorDayOfWeek = excluded.factorDayOfWeek,
+            factorOccupancy = excluded.factorOccupancy,
+            factorLeadTime = excluded.factorLeadTime,
+            factorEvent = excluded.factorEvent,
+            factorMarket = excluded.factorMarket,
+            constraintsAppliedJson = excluded.constraintsAppliedJson,
+            explanation = excluded.explanation,
+            confidenceScore = excluded.confidenceScore,
+            dataQualityStatus = excluded.dataQualityStatus,
+            lifecycleState = excluded.lifecycleState,
+            shadowModelRate = excluded.shadowModelRate,
+            mlBookingProb = excluded.mlBookingProb,
+            mlCancelProb = excluded.mlCancelProb,
+            mlExpectedRevenue = excluded.mlExpectedRevenue,
+            mlEventImpactLiftPct = excluded.mlEventImpactLiftPct,
+            mlModelVersion = excluded.mlModelVersion,
+            updatedAt = excluded.updatedAt`,
+          ...params
+        )
+      );
     }
 
+    const allOps = [...sqlStatements, ...shadowUpdates];
+    for (let i = 0; i < allOps.length; i += 40) {
+      await db.$transaction(allOps.slice(i, i + 40));
+    }
+
+    const totalUpdated = upsertRows.length + shadowUpdates.length;
     const completed = await db.pricingRun.update({
       where: { id: run.id },
       data: {
         status: 'Completed',
         propertyCount: properties.length,
-        recommendationCount: upserts.length,
+        recommendationCount: totalUpdated,
         completedAt: new Date(),
       },
     });
@@ -421,7 +510,7 @@ export async function runPricingEngine(options?: {
         details: JSON.stringify({
           horizonDays,
           propertyCount: properties.length,
-          recommendationCount: upserts.length,
+          recommendationCount: totalUpdated,
         }),
       },
     });

@@ -168,7 +168,10 @@ export function PricingCalendarView({
     fetch(`/api/recommendations?propertyId=${encodeURIComponent(activeProp.id)}&limit=400`, {
       cache: 'no-store',
     })
-      .then((r) => r.json())
+      .then(async (r) => {
+        const txt = await r.text();
+        return JSON.parse(txt);
+      })
       .then((json) => {
         if (!cancelled && json?.success && Array.isArray(json.data)) {
           setPropFetchedRecs(json.data);

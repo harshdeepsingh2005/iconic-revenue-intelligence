@@ -132,6 +132,15 @@ export interface MlWorkspacePayload {
   }>;
 }
 
+async function safeJson<T = Record<string, unknown>>(res: Response): Promise<T> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`Server returned HTTP ${res.status} (non-JSON response)`);
+  }
+}
+
 export function useMlWorkspaceData() {
   const [data, setData] = useState<MlWorkspacePayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -142,8 +151,10 @@ export function useMlWorkspaceData() {
     setLoading(true);
     try {
       const res = await fetch('/api/ml', { cache: 'no-store' });
-      const json = (await res.json()) as { success?: boolean; data?: MlWorkspacePayload };
+      const json = await safeJson<{ success?: boolean; data?: MlWorkspacePayload }>(res);
       if (json.success && json.data) setData(json.data);
+    } catch (e) {
+      setFeedback(e instanceof Error ? e.message : 'Unable to load ML workspace');
     } finally {
       setLoading(false);
     }
@@ -163,13 +174,15 @@ export function useMlWorkspaceData() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
-        const json = (await res.json()) as { success?: boolean; error?: string };
+        const json = await safeJson<{ success?: boolean; error?: string }>(res);
         if (!res.ok || !json.success) {
-          setFeedback(json.error || `${label} failed`);
+          setFeedback(json.error || `${label} failed (HTTP ${res.status})`);
         } else {
           setFeedback(`${label} completed.`);
           await reload();
         }
+      } catch (e) {
+        setFeedback(e instanceof Error ? e.message : `${label} failed`);
       } finally {
         setBusyAction(null);
       }
@@ -180,8 +193,13 @@ export function useMlWorkspaceData() {
   return { data, loading, busyAction, feedback, runMlAction, reload };
 }
 
-export function LiveDemandIntelligenceSection() {
-  const { data, busyAction, feedback, runMlAction } = useMlWorkspaceData();
+export function LiveDemandIntelligenceSection({
+  sharedState,
+}: {
+  sharedState?: ReturnType<typeof useMlWorkspaceData>;
+} = {}) {
+  const ownState = useMlWorkspaceData();
+  const { data, busyAction, feedback, runMlAction } = sharedState || ownState;
 
   if (!data) return null;
 
@@ -752,22 +770,24 @@ export function OperatorAuthGovernanceCard({
   const [busy, setBusy] = useState(false);
 
   const loadAuth = useCallback(async () => {
-    const res = await fetch('/api/auth', { cache: 'no-store' });
-    const json = (await res.json()) as {
-      success?: boolean;
-      data?: {
-        actor: typeof actor;
-        users: typeof users;
-        enforceAuth?: boolean;
-        devRoleSwitchAllowed?: boolean;
-      };
-    };
-    if (json.success && json.data) {
-      setActor(json.data.actor);
-      setUsers(json.data.users || []);
-      setEnforceAuth(Boolean(json.data.enforceAuth));
-      setDevSwitchAllowed(Boolean(json.data.devRoleSwitchAllowed));
-    }
+    try {
+      const res = await fetch('/api/auth', { cache: 'no-store' });
+      const json = await safeJson<{
+        success?: boolean;
+        data?: {
+          actor: typeof actor;
+          users: typeof users;
+          enforceAuth?: boolean;
+          devRoleSwitchAllowed?: boolean;
+        };
+      }>(res);
+      if (json.success && json.data) {
+        setActor(json.data.actor);
+        setUsers(json.data.users || []);
+        setEnforceAuth(Boolean(json.data.enforceAuth));
+        setDevSwitchAllowed(Boolean(json.data.devRoleSwitchAllowed));
+      }
+    } catch {}
   }, []);
 
   useEffect(() => {
@@ -784,10 +804,12 @@ export function OperatorAuthGovernanceCard({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'switch_role', role }),
       });
-      const j = (await res.json()) as { success?: boolean; error?: string };
+      const j = await safeJson<{ success?: boolean; error?: string }>(res);
       if (!j.success) setAuthError(j.error || 'Role switch rejected');
       await loadAuth();
       onRoleChanged?.();
+    } catch (e) {
+      setAuthError(e instanceof Error ? e.message : 'Role switch rejected');
     } finally {
       setBusy(false);
     }
@@ -804,7 +826,7 @@ export function OperatorAuthGovernanceCard({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'login', email, password }),
       });
-      const j = (await res.json()) as { success?: boolean; error?: string };
+      const j = await safeJson<{ success?: boolean; error?: string }>(res);
       if (!j.success) {
         setAuthError(j.error || 'Sign in failed');
       } else {
@@ -813,6 +835,8 @@ export function OperatorAuthGovernanceCard({
         await loadAuth();
         onRoleChanged?.();
       }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Sign in failed');
     } finally {
       setBusy(false);
     }
@@ -852,7 +876,7 @@ export function OperatorAuthGovernanceCard({
           role: newRole,
         }),
       });
-      const j = (await res.json()) as { success?: boolean; error?: string };
+      const j = await safeJson<{ success?: boolean; error?: string }>(res);
       if (!j.success) {
         setAuthError(j.error || 'Failed to create user');
       } else {
@@ -862,6 +886,8 @@ export function OperatorAuthGovernanceCard({
         setAuthNotice(`Created user (${newRole}).`);
         await loadAuth();
       }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Failed to create user');
     } finally {
       setBusy(false);
     }
@@ -877,12 +903,14 @@ export function OperatorAuthGovernanceCard({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'update_user_role', targetUserId, role }),
       });
-      const j = (await res.json()) as { success?: boolean; error?: string };
+      const j = await safeJson<{ success?: boolean; error?: string }>(res);
       if (!j.success) setAuthError(j.error || 'Role update failed');
       else {
         setAuthNotice(`Updated role to ${role}.`);
         await loadAuth();
       }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Role update failed');
     } finally {
       setBusy(false);
     }
@@ -898,12 +926,14 @@ export function OperatorAuthGovernanceCard({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'set_user_status', targetUserId, isActive }),
       });
-      const j = (await res.json()) as { success?: boolean; error?: string };
+      const j = await safeJson<{ success?: boolean; error?: string }>(res);
       if (!j.success) setAuthError(j.error || 'Status update failed');
       else {
         setAuthNotice(isActive ? 'User activated.' : 'User deactivated.');
         await loadAuth();
       }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Status update failed');
     } finally {
       setBusy(false);
     }

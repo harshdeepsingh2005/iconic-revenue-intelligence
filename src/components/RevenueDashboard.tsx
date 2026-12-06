@@ -323,14 +323,11 @@ export function RevenueDashboard() {
 
   const handleRunEngine = async () => {
     const allProps = overview?.properties || [];
-    const chunkSize = 3;
     const chunks: string[][] =
       selectedPropertyId !== 'ALL'
         ? [[selectedPropertyId]]
         : allProps.length > 0
-        ? Array.from({ length: Math.ceil(allProps.length / chunkSize) }, (_, idx) =>
-            allProps.slice(idx * chunkSize, idx * chunkSize + chunkSize).map((p) => p.id)
-          )
+        ? allProps.map((p) => [p.id])
         : [[]];
 
     setBusyMessage('Running pricing engine & ML shadow models (60-day horizon)...');
@@ -340,27 +337,40 @@ export function RevenueDashboard() {
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i];
         if (chunks.length > 1) {
+          const propName = allProps[i]?.name || `${i + 1}`;
           setBusyMessage(
-            `Running pricing engine (${Math.min((i + 1) * chunkSize, allProps.length)}/${allProps.length} properties, 60-day horizon)...`
+            `Pricing ${propName} (${i + 1}/${allProps.length}, 60-day horizon)...`
           );
         }
-        const res = await fetch('/api/pricing/run', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            horizonDays: 60,
-            ...(chunk.length === 1
-              ? { propertyId: chunk[0] }
-              : chunk.length > 1
-              ? { propertyIds: chunk }
-              : {}),
-          }),
+        const runChunk = async () => {
+          const res = await fetch('/api/pricing/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              horizonDays: 60,
+              ...(chunk.length === 1
+                ? { propertyId: chunk[0] }
+                : chunk.length > 1
+                ? { propertyIds: chunk }
+                : {}),
+            }),
+          });
+          const json = await safeJson<{
+            success?: boolean;
+            error?: string;
+            data?: { recommendationCount?: number; propertyCount?: number };
+          }>(res);
+          return { res, json };
+        };
+
+        let { res, json } = await runChunk().catch(async (err) => {
+          if (err instanceof Error && err.message.includes('HTTP 503')) {
+            await new Promise((r) => setTimeout(r, 600));
+            return runChunk();
+          }
+          throw err;
         });
-        const json = await safeJson<{
-          success?: boolean;
-          error?: string;
-          data?: { recommendationCount?: number; propertyCount?: number };
-        }>(res);
+
         if (!res.ok || !json.success) {
           throw new Error(json.error || `Run failed (HTTP ${res.status})`);
         }

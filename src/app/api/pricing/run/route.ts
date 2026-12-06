@@ -12,7 +12,7 @@ const RunSchema = z.object({
 
 export async function POST(req: NextRequest) {
   try {
-    const rl = await checkRateLimitAsync(`pricing-run:${getClientIp(req)}`, 20, 60000);
+    const rl = await checkRateLimitAsync(`pricing-run:${getClientIp(req)}`, 60, 60000);
     if (!rl.allowed) {
       return NextResponse.json({ success: false, error: 'Rate limit exceeded' }, { status: 429 });
     }

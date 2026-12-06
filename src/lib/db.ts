@@ -3,6 +3,7 @@ import { PrismaD1 } from '@prisma/adapter-d1';
 
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
+  d1Clients: WeakMap<object, PrismaClient> | undefined;
 };
 
 function getPrismaInstance(): PrismaClient {
@@ -12,8 +13,16 @@ function getPrismaInstance(): PrismaClient {
     const { getCloudflareContext } = require('@opennextjs/cloudflare');
     const ctx = getCloudflareContext({ async: false });
     if (ctx?.env?.DB) {
-      const adapter = new PrismaD1(ctx.env.DB);
-      return new PrismaClient({ adapter });
+      if (!globalForPrisma.d1Clients) {
+        globalForPrisma.d1Clients = new WeakMap<object, PrismaClient>();
+      }
+      let cached = globalForPrisma.d1Clients.get(ctx.env.DB);
+      if (!cached) {
+        const adapter = new PrismaD1(ctx.env.DB);
+        cached = new PrismaClient({ adapter });
+        globalForPrisma.d1Clients.set(ctx.env.DB, cached);
+      }
+      return cached;
     }
   } catch {
     // Not in Cloudflare Worker runtime (local Node.js, build, or Vitest)

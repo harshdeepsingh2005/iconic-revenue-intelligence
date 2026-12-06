@@ -376,7 +376,11 @@ export function RevenueDashboard() {
             json = out.json;
             break;
           } catch (err) {
-            if (err instanceof Error && err.message.includes('HTTP 503') && attempt < 2) {
+            if (
+              err instanceof Error &&
+              (err.message.includes('HTTP 503') || err.message.includes('HTTP 500')) &&
+              attempt < 2
+            ) {
               await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
               continue;
             }

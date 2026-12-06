@@ -251,6 +251,107 @@ export async function bulkEditAndApproveRecommendations(
 }
 
 /**
+ * Upserts manual/operator rates across one or more (propertyId, stayDate) pairs,
+ * including future "Base Policy" dates that do not yet have a PricingRecommendation row.
+ */
+export async function bulkUpsertPropertyOverrides(
+  propertyId: string,
+  items: Array<{ stayDate: string; rate: number }>,
+  actor: string,
+  reason?: string,
+  organisationId = 'org_iconic_spaces'
+) {
+  if (items.length === 0) return { updated: 0 };
+  const property = await db.property.findFirst({
+    where: { id: propertyId, organisationId },
+    include: { policy: true },
+  });
+  if (!property) {
+    throw new Error('Property not found for your organisation.');
+  }
+
+  const floor = property.policy?.minFloorRate ?? 25;
+  const ceiling = property.policy?.maxCeilingRate ?? 5000;
+  for (const item of items) {
+    const rounded = Math.round(item.rate);
+    if (!Number.isFinite(rounded) || rounded < floor || rounded > ceiling) {
+      throw new Error(
+        `Rate £${rounded} for ${item.stayDate} violates policy bounds [£${floor}, £${ceiling}].`
+      );
+    }
+  }
+
+  let latestRun = await db.pricingRun.findFirst({
+    where: { organisationId },
+    orderBy: { startedAt: 'desc' },
+  });
+  if (!latestRun) {
+    latestRun = await db.pricingRun.create({
+      data: {
+        organisationId,
+        ruleSetVersion: 'manual-calendar-override',
+        horizonDays: 120,
+        status: 'Completed',
+        propertyCount: 1,
+        recommendationCount: items.length,
+        notes: 'Created for manual calendar price override',
+        completedAt: new Date(),
+      },
+    });
+  }
+
+  const now = new Date();
+  const ops = items.map((item) => {
+    const rounded = Math.round(item.rate);
+    return db.pricingRecommendation.upsert({
+      where: { propertyId_stayDate: { propertyId, stayDate: item.stayDate } },
+      create: {
+        runId: latestRun.id,
+        propertyId,
+        stayDate: item.stayDate,
+        currency: property.currency,
+        baseRate: property.baseRate,
+        calculatedRate: rounded,
+        recommendedRate: rounded,
+        minStay: property.policy?.defaultMinStay ?? 2,
+        explanation: reason || 'Manual rate set in calendar',
+        confidenceScore: 1,
+        dataQualityStatus: 'Valid',
+        lifecycleState: 'EditedAndApproved',
+        approvedRate: rounded,
+        approvedBy: actor,
+        approvedAt: now,
+      },
+      update: {
+        lifecycleState: 'EditedAndApproved',
+        approvedRate: rounded,
+        approvedBy: actor,
+        approvedAt: now,
+        rejectionReason: reason || null,
+      },
+    });
+  });
+
+  for (let i = 0; i < ops.length; i += 25) {
+    await db.$transaction(ops.slice(i, i + 25));
+  }
+
+  await db.auditEvent.create({
+    data: {
+      organisationId,
+      actor,
+      action: 'CALENDAR_BULK_OVERRIDE_SAVED',
+      scopeType: 'Property',
+      scopeId: propertyId,
+      newValue: `Saved ${items.length} calendar overrides`,
+      details: reason || 'Calendar Edit All / Base Policy override',
+    },
+  });
+
+  return { updated: items.length };
+}
+
+/**
  * Rejects multiple recommendations in one operation with an audit trail per night.
  */
 export async function bulkRejectRecommendations(

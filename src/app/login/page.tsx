@@ -21,7 +21,14 @@ export default function LoginPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'login', email, password }),
       });
-      const json = (await res.json()) as { success?: boolean; error?: string };
+      const txt = await res.text();
+      let json: { success?: boolean; error?: string };
+      try {
+        json = JSON.parse(txt);
+      } catch {
+        setError(`Authentication service returned HTTP ${res.status}`);
+        return;
+      }
       if (!json.success) {
         setError(json.error || 'Invalid credentials');
         return;

@@ -968,7 +968,7 @@ export function RevenueDashboard() {
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ action: 'login', email: loginEmail, password: loginPassword }),
                     });
-                    const j = (await res.json()) as { success?: boolean; error?: string };
+                    const j = await safeJson<{ success?: boolean; error?: string }>(res);
                     if (!j.success) {
                       setLoginError(j.error || 'Invalid credentials');
                     } else {
@@ -976,6 +976,8 @@ export function RevenueDashboard() {
                       setAuthRequired(false);
                       await loadData();
                     }
+                  } catch (err) {
+                    setLoginError(err instanceof Error ? err.message : 'Sign in failed');
                   } finally {
                     setLoginBusy(false);
                   }
@@ -1087,36 +1089,55 @@ export function RevenueDashboard() {
               matrixRows={a.byProperty}
               recommendations={recommendations}
               onRunForProperty={(pid) => {
-                setBusyMessage('Running 30-day pricing for property...');
-                void fetch('/api/pricing/run', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ propertyId: pid, horizonDays: 30 }),
-                })
-                  .then((r) => r.json())
-                  .then((j) => {
-                    if (!j.success) throw new Error(j.error);
-                    notify('ok', `Generated ${j.data.recommendationCount} recommendations.`);
-                    return loadData();
-                  })
-                  .catch((e) => notify('err', e instanceof Error ? e.message : 'Run failed'))
-                  .finally(() => setBusyMessage(null));
+                void (async () => {
+                  setBusyMessage('Running 4-month (120-day) pricing for property...');
+                  try {
+                    let total = 0;
+                    for (const startOffsetDays of [0, 30, 60, 90]) {
+                      const res = await fetch('/api/pricing/run', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ propertyId: pid, startOffsetDays, horizonDays: 30 }),
+                      });
+                      const j = await safeJson<{ success?: boolean; error?: string; data?: { recommendationCount?: number } }>(res);
+                      if (!res.ok || !j.success) throw new Error(j.error || `Run failed (HTTP ${res.status})`);
+                      total += j.data?.recommendationCount ?? 0;
+                    }
+                    notify('ok', `Generated ${total} recommendations (120-day horizon).`);
+                    await loadData();
+                  } catch (e) {
+                    notify('err', e instanceof Error ? e.message : 'Run failed');
+                  } finally {
+                    setBusyMessage(null);
+                  }
+                })();
               }}
               onBatchRunForProperties={(pids) => {
-                setBusyMessage(`Batch re-pricing ${pids.length} properties...`);
-                void fetch('/api/pricing/run', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ propertyIds: pids, horizonDays: 30 }),
-                })
-                  .then((r) => r.json())
-                  .then((j) => {
-                    if (!j.success) throw new Error(j.error);
-                    notify('ok', `Batch generated ${j.data.recommendationCount} recommendations across ${pids.length} properties.`);
-                    return loadData();
-                  })
-                  .catch((e) => notify('err', e instanceof Error ? e.message : 'Batch run failed'))
-                  .finally(() => setBusyMessage(null));
+                void (async () => {
+                  setBusyMessage(`Batch re-pricing ${pids.length} properties (4-month horizon)...`);
+                  try {
+                    let total = 0;
+                    for (let idx = 0; idx < pids.length; idx++) {
+                      const pid = pids[idx];
+                      for (const startOffsetDays of [0, 30, 60, 90]) {
+                        const res = await fetch('/api/pricing/run', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ propertyId: pid, startOffsetDays, horizonDays: 30 }),
+                        });
+                        const j = await safeJson<{ success?: boolean; error?: string; data?: { recommendationCount?: number } }>(res);
+                        if (!res.ok || !j.success) throw new Error(j.error || `Batch run failed (HTTP ${res.status})`);
+                        total += j.data?.recommendationCount ?? 0;
+                      }
+                    }
+                    notify('ok', `Batch generated ${total} recommendations across ${pids.length} properties.`);
+                    await loadData();
+                  } catch (e) {
+                    notify('err', e instanceof Error ? e.message : 'Batch run failed');
+                  } finally {
+                    setBusyMessage(null);
+                  }
+                })();
               }}
               onOpenCalendar={(pid) => {
                 setSelectedPropertyId(pid);
@@ -1169,6 +1190,12 @@ export function RevenueDashboard() {
                   recommendations={recommendations}
                   holidays={overview.holidays}
                   localEvents={overview.localEvents || []}
+                  onBulkUpsertOverrides={async (propertyId, items, reason) => {
+                    await handleAction(
+                      { action: 'bulk_upsert_overrides', propertyId, items, reason },
+                      `Saved & approved ${items.length} calendar ${items.length === 1 ? 'rate' : 'rates'}.`
+                    );
+                  }}
                   onAddFestival={async (payload) => {
                     setBusyMessage(`Saving "${payload.name}" & re-pricing 4-month calendar...`);
                     try {

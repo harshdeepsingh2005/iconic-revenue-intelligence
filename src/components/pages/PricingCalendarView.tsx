@@ -8,6 +8,7 @@ import {
   CheckSquare,
   ChevronLeft,
   ChevronRight,
+  Edit3,
   Send,
   Sparkles,
   Square,
@@ -140,6 +141,7 @@ export function PricingCalendarView({
   onPushApproved,
   onAddFestival,
   onDeleteFestival,
+  onBulkUpsertOverrides,
   busy,
 }: {
   properties: CalendarProperty[];
@@ -162,6 +164,11 @@ export function PricingCalendarView({
     ticketSignal: 'Medium' | 'High' | 'SoldOut';
   }) => Promise<void>;
   onDeleteFestival?: (id: string) => Promise<void>;
+  onBulkUpsertOverrides?: (
+    propertyId: string,
+    items: Array<{ stayDate: string; rate: number }>,
+    reason?: string
+  ) => Promise<void>;
   busy: boolean;
 }) {
   const activeProp =
@@ -193,6 +200,21 @@ export function PricingCalendarView({
   const [festEnd, setFestEnd] = useState(now.toISOString().slice(0, 10));
   const [festCity, setFestCity] = useState<'Cardiff' | 'London' | 'All'>('Cardiff');
   const [festSignal, setFestSignal] = useState<'Medium' | 'High' | 'SoldOut'>('High');
+
+  // Edit All Prices pop-up modal state
+  const [showEditAllModal, setShowEditAllModal] = useState(false);
+  const [modalRates, setModalRates] = useState<Record<string, string>>({});
+  const [modalFixedRate, setModalFixedRate] = useState('');
+
+  const openEditAllModal = () => {
+    const initial: Record<string, string> = {};
+    for (const c of monthCells) {
+      initial[c.dateStr] = String(c.rec ? c.rec.approvedRate ?? c.rec.recommendedRate : c.fallbackRate);
+    }
+    setModalRates(initial);
+    setModalFixedRate('');
+    setShowEditAllModal(true);
+  };
 
   // Load full per-property recommendations so switching properties shows the entire month
   useEffect(() => {
@@ -492,6 +514,21 @@ export function PricingCalendarView({
           <span className="text-[11px] tnum mr-1" style={{ color: 'var(--outline)' }}>
             {pendingPropIds.length} review · {approvedPropIds.length} ready · {verifiedPropCount} verified
           </span>
+          {onBulkUpsertOverrides && activeProp && (
+            <button
+              type="button"
+              onClick={openEditAllModal}
+              className="h-8 px-3 rounded-lg text-xs font-semibold border inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              style={{
+                backgroundColor: 'var(--surface-container-low)',
+                borderColor: 'var(--card-border)',
+                color: 'var(--primary)',
+              }}
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+              <span>Edit All Prices</span>
+            </button>
+          )}
           {onAddFestival && (
             <button
               type="button"
@@ -1158,7 +1195,7 @@ export function PricingCalendarView({
                 <div>
                   <div className="text-[10px] font-bold uppercase tracking-wider flex items-center gap-1" style={{ color: 'var(--tertiary-fixed-dim)' }}>
                     <Calendar className="w-3 h-3" />
-                    <span>Nightly Rate Preview</span>
+                    <span>Nightly Rate Control</span>
                   </div>
                   <h3 className="text-base font-bold mt-0.5 tnum">{activeCell.dateStr}</h3>
                   <div className="text-xs tnum" style={{ color: 'var(--outline)' }}>
@@ -1176,10 +1213,59 @@ export function PricingCalendarView({
                 className="p-3 rounded-lg border text-sm font-mono font-bold tnum"
                 style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)', color: 'var(--primary)' }}
               >
-                Suggested Rate: £{activeCell.fallbackRate}
+                Policy Suggested Rate: £{activeCell.fallbackRate}
               </div>
+              {onBulkUpsertOverrides && activeProp && (
+                <div className="space-y-2.5 pt-2 border-t" style={{ borderColor: 'var(--card-border)' }}>
+                  <label className="text-[11px] font-bold block" style={{ color: 'var(--outline)' }}>
+                    Set &amp; Approve Rate (£)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[-10, -5, 5, 10].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() => {
+                          const base = Number(editValue || activeCell.fallbackRate);
+                          setEditValue(String(Math.max(1, Math.round(base * (1 + pct / 100)))));
+                        }}
+                        className="px-2 py-1 rounded text-[11px] font-bold border tnum"
+                        style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+                      >
+                        {pct > 0 ? `+${pct}%` : `${pct}%`}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      aria-label="Base policy override rate in GBP"
+                      type="number"
+                      value={editValue !== '' ? editValue : String(activeCell.fallbackRate)}
+                      onChange={(e) => setEditValue(e.target.value)}
+                      className="flex-1 h-9 px-3 rounded-lg border font-mono font-bold text-sm tnum"
+                      style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || !Number.isFinite(currentEditRate) || currentEditRate <= 0}
+                      onClick={() =>
+                        void onBulkUpsertOverrides(
+                          activeProp.id,
+                          [{ stayDate: activeCell.dateStr, rate: currentEditRate }],
+                          'Base Policy cell updated from calendar'
+                        )
+                      }
+                      className="h-9 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 disabled:opacity-40"
+                      style={{ backgroundColor: 'var(--secondary-container)', color: 'var(--on-secondary)' }}
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Save £{currentEditRate}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
               <p className="text-xs" style={{ color: 'var(--on-surface-variant)' }}>
-                Calculated from property base rate &amp; policy multiplier. Run <strong>Re-Pricing Engine</strong> to generate full ML &amp; demand-factor recommendations for this date.
+                You can edit this date directly above or run <strong>Re-Pricing Engine</strong> for full 4-month ML &amp; demand-factor scoring.
               </p>
             </div>
           ) : (
@@ -1189,6 +1275,237 @@ export function PricingCalendarView({
           )}
         </div>
       </div>
+
+      {/* Edit All Prices Modal (Pop-Up for entire month including Base Policy cells) */}
+      {showEditAllModal && activeProp && onBulkUpsertOverrides && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div
+            className="w-full max-w-3xl max-h-[88vh] rounded-2xl border flex flex-col overflow-hidden"
+            style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+          >
+            <div
+              className="p-4 border-b flex items-center justify-between gap-3"
+              style={{ borderColor: 'var(--card-border)' }}
+            >
+              <div>
+                <h3 className="text-base font-bold" style={{ color: 'var(--primary)' }}>
+                  Edit All Prices · {activeProp.name} ({monthLabel})
+                </h3>
+                <p className="text-xs" style={{ color: 'var(--on-surface-variant)' }}>
+                  Adjust any night in {monthLabel} (including Base Policy dates) and save as Edited &amp; Approved.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEditAllModal(false)}
+                className="p-1.5 rounded-lg border"
+                style={{ borderColor: 'var(--card-border)' }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Quick Bulk Controls inside Modal */}
+            <div
+              className="px-4 py-2.5 border-b flex flex-wrap items-center gap-2"
+              style={{ backgroundColor: 'var(--surface-container-low)', borderColor: 'var(--card-border)' }}
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  setModalRates((prev) => {
+                    const next = { ...prev };
+                    for (const c of monthCells) {
+                      const v = Number(next[c.dateStr] || c.fallbackRate);
+                      next[c.dateStr] = String(Math.max(1, Math.round(v * 1.1)));
+                    }
+                    return next;
+                  })
+                }
+                className="h-7 px-2.5 rounded border text-[11px] font-bold"
+                style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+              >
+                +10% All
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setModalRates((prev) => {
+                    const next = { ...prev };
+                    for (const c of monthCells) {
+                      const v = Number(next[c.dateStr] || c.fallbackRate);
+                      next[c.dateStr] = String(Math.max(1, Math.round(v * 0.9)));
+                    }
+                    return next;
+                  })
+                }
+                className="h-7 px-2.5 rounded border text-[11px] font-bold"
+                style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+              >
+                -10% All
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setModalRates((prev) => {
+                    const next = { ...prev };
+                    for (const c of monthCells) {
+                      if (c.rec?.shadowModelRate != null) {
+                        next[c.dateStr] = String(Math.round(c.rec.shadowModelRate));
+                      }
+                    }
+                    return next;
+                  })
+                }
+                className="h-7 px-2.5 rounded border text-[11px] font-bold"
+                style={{
+                  backgroundColor: 'var(--surface-container-lowest)',
+                  borderColor: 'var(--tertiary-fixed-dim)',
+                  color: 'var(--tertiary-fixed-dim)',
+                }}
+              >
+                Match AI Shadow
+              </button>
+              <div className="flex items-center gap-1 ml-auto">
+                <input
+                  type="number"
+                  placeholder="Set all £"
+                  value={modalFixedRate}
+                  onChange={(e) => setModalFixedRate(e.target.value)}
+                  className="w-24 h-7 px-2 rounded border text-xs font-mono tnum"
+                  style={{ backgroundColor: 'var(--surface-container-lowest)', borderColor: 'var(--card-border)' }}
+                />
+                <button
+                  type="button"
+                  disabled={!Number.isFinite(Number(modalFixedRate)) || Number(modalFixedRate) <= 0}
+                  onClick={() => {
+                    const v = String(Math.round(Number(modalFixedRate)));
+                    const next: Record<string, string> = {};
+                    for (const c of monthCells) next[c.dateStr] = v;
+                    setModalRates(next);
+                  }}
+                  className="h-7 px-2.5 rounded text-[11px] font-bold disabled:opacity-40"
+                  style={{ backgroundColor: 'var(--secondary-container)', color: 'var(--on-secondary)' }}
+                >
+                  Apply Fixed
+                </button>
+              </div>
+            </div>
+
+            {/* Scrollable Month Table */}
+            <div className="flex-1 overflow-y-auto p-4">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b text-left" style={{ borderColor: 'var(--card-border)', color: 'var(--outline)' }}>
+                    <th className="py-2">Date</th>
+                    <th className="py-2">Day</th>
+                    <th className="py-2">Status</th>
+                    <th className="py-2 text-right">Base</th>
+                    <th className="py-2 text-right">AI Shadow</th>
+                    <th className="py-2 text-right">Current</th>
+                    <th className="py-2 text-right">New Rate (£)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {monthCells.map((c) => {
+                    const cur = c.rec ? c.rec.approvedRate ?? c.rec.recommendedRate : c.fallbackRate;
+                    const val = modalRates[c.dateStr] ?? String(cur);
+                    const changed = Number(val) !== cur;
+                    return (
+                      <tr key={c.dateStr} className="border-b" style={{ borderColor: 'var(--surface-container)' }}>
+                        <td className="py-1.5 font-mono font-semibold tnum">{c.dateStr}</td>
+                        <td className="py-1.5">{c.dow}</td>
+                        <td className="py-1.5">
+                          <span className="text-[11px]" style={{ color: 'var(--on-surface-variant)' }}>
+                            {c.holiday || (c.rec ? c.rec.lifecycleState : 'Base Policy')}
+                          </span>
+                        </td>
+                        <td className="py-1.5 text-right tnum">£{activeProp.baseRate}</td>
+                        <td className="py-1.5 text-right tnum" style={{ color: 'var(--tertiary-fixed-dim)' }}>
+                          {c.rec?.shadowModelRate != null ? `£${c.rec.shadowModelRate}` : '—'}
+                        </td>
+                        <td className="py-1.5 text-right tnum">£{cur}</td>
+                        <td className="py-1.5 text-right">
+                          <input
+                            type="number"
+                            value={val}
+                            onChange={(e) =>
+                              setModalRates((prev) => ({ ...prev, [c.dateStr]: e.target.value }))
+                            }
+                            className="w-24 h-7 px-2 rounded border text-right font-mono font-bold text-xs tnum"
+                            style={{
+                              backgroundColor: 'var(--surface-container-low)',
+                              borderColor: changed ? 'var(--secondary-container)' : 'var(--card-border)',
+                            }}
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div
+              className="p-4 border-t flex items-center justify-between gap-3"
+              style={{ borderColor: 'var(--card-border)' }}
+            >
+              <button
+                type="button"
+                onClick={openEditAllModal}
+                className="h-8 px-3 rounded-lg text-xs font-semibold border"
+                style={{ borderColor: 'var(--card-border)' }}
+              >
+                Reset
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowEditAllModal(false)}
+                  className="h-8 px-3 rounded-lg text-xs font-semibold border"
+                  style={{ borderColor: 'var(--card-border)' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    const items = monthCells
+                      .map((c) => {
+                        const cur = c.rec ? c.rec.approvedRate ?? c.rec.recommendedRate : c.fallbackRate;
+                        const next = Number(modalRates[c.dateStr] ?? cur);
+                        return { stayDate: c.dateStr, cur, next };
+                      })
+                      .filter((x) => Number.isFinite(x.next) && x.next > 0 && x.next !== x.cur)
+                      .map((x) => ({ stayDate: x.stayDate, rate: Math.round(x.next) }));
+
+                    const payload =
+                      items.length > 0
+                        ? items
+                        : monthCells.map((c) => ({
+                            stayDate: c.dateStr,
+                            rate: Math.round(
+                              Number(modalRates[c.dateStr] ?? (c.rec ? c.rec.approvedRate ?? c.rec.recommendedRate : c.fallbackRate))
+                            ),
+                          }));
+
+                    void onBulkUpsertOverrides(
+                      activeProp.id,
+                      payload,
+                      `Edit All Prices modal (${monthLabel})`
+                    ).then(() => setShowEditAllModal(false));
+                  }}
+                  className="h-8 px-4 rounded-lg text-xs font-bold disabled:opacity-40"
+                  style={{ backgroundColor: 'var(--secondary-container)', color: 'var(--on-secondary)' }}
+                >
+                  Save &amp; Approve Changes
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

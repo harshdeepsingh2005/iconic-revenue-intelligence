@@ -5,6 +5,7 @@ import {
   approveRecommendations,
   bulkEditAndApproveRecommendations,
   bulkRejectRecommendations,
+  bulkUpsertPropertyOverrides,
   editAndApproveRecommendation,
   publishRecommendationsViaPms,
   rejectRecommendation,
@@ -29,6 +30,21 @@ const ActionSchema = z.discriminatedUnion('action', [
     ids: z.array(z.string().min(1)).min(1),
     mode: z.enum(['fixed', 'pct_delta', 'gbp_delta']),
     value: z.number().finite(),
+    reason: z.string().max(240).optional(),
+    actor: z.string().min(1).optional(),
+  }),
+  z.object({
+    action: z.literal('bulk_upsert_overrides'),
+    propertyId: z.string().min(1),
+    items: z
+      .array(
+        z.object({
+          stayDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+          rate: z.number().finite().positive(),
+        })
+      )
+      .min(1)
+      .max(150),
     reason: z.string().max(240).optional(),
     actor: z.string().min(1).optional(),
   }),
@@ -77,7 +93,9 @@ export async function POST(req: NextRequest) {
     const requiredPerm =
       input.action === 'publish' || input.action === 'rollback'
         ? 'publish_to_pms'
-        : input.action === 'edit_approve' || input.action === 'bulk_edit_approve'
+        : input.action === 'edit_approve' ||
+          input.action === 'bulk_edit_approve' ||
+          input.action === 'bulk_upsert_overrides'
         ? 'edit_rates'
         : 'approve_recommendations';
 
@@ -105,6 +123,16 @@ export async function POST(req: NextRequest) {
         input.ids,
         input.mode,
         input.value,
+        actor,
+        input.reason,
+        orgId
+      );
+      return NextResponse.json({ success: true, data: res });
+    }
+    if (input.action === 'bulk_upsert_overrides') {
+      const res = await bulkUpsertPropertyOverrides(
+        input.propertyId,
+        input.items,
         actor,
         input.reason,
         orgId

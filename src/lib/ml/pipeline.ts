@@ -177,13 +177,17 @@ export async function loadActiveMlSuite(organisationId: string): Promise<Trained
   });
 
   const collect = (metric: string): TrainedModelEntry[] => {
-    const activeFirst = [
-      ...models.filter((m) => m.targetMetric === metric && m.deploymentStatus === 'Active'),
-      ...models.filter((m) => m.targetMetric === metric && m.deploymentStatus === 'Shadow'),
-    ];
+    const active = models.filter(
+      (m) => m.targetMetric === metric && m.deploymentStatus === 'Active'
+    );
+    // Only evaluate Active model(s) during live pricing runs; fall back to latest Shadow only if none Active
+    const candidates =
+      active.length > 0
+        ? active
+        : models.filter((m) => m.targetMetric === metric && m.deploymentStatus === 'Shadow').slice(0, 1);
     const seen = new Set<string>();
     const out: TrainedModelEntry[] = [];
-    for (const row of activeFirst) {
+    for (const row of candidates) {
       if (seen.has(row.modelFamily)) continue;
       seen.add(row.modelFamily);
       try {

@@ -363,16 +363,29 @@ export function RevenueDashboard() {
           return { res, json };
         };
 
-        let { res, json } = await runChunk().catch(async (err) => {
-          if (err instanceof Error && err.message.includes('HTTP 503')) {
-            await new Promise((r) => setTimeout(r, 600));
-            return runChunk();
+        let res: Response | null = null;
+        let json: {
+          success?: boolean;
+          error?: string;
+          data?: { recommendationCount?: number; propertyCount?: number };
+        } = {};
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const out = await runChunk();
+            res = out.res;
+            json = out.json;
+            break;
+          } catch (err) {
+            if (err instanceof Error && err.message.includes('HTTP 503') && attempt < 2) {
+              await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+              continue;
+            }
+            throw err;
           }
-          throw err;
-        });
+        }
 
-        if (!res.ok || !json.success) {
-          throw new Error(json.error || `Run failed (HTTP ${res.status})`);
+        if (!res || !res.ok || !json.success) {
+          throw new Error(json.error || `Run failed (HTTP ${res?.status ?? 503})`);
         }
         totalRecs += json.data?.recommendationCount ?? 0;
         totalProps += json.data?.propertyCount ?? chunk.length;

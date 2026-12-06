@@ -49,7 +49,7 @@ export async function runPricingEngine(options?: {
   organisationId?: string;
 }) {
   const organisationId = options?.organisationId || 'org_iconic_spaces';
-  const horizonDays = Math.min(90, Math.max(1, options?.horizonDays ?? 30));
+  const horizonDays = Math.min(90, Math.max(1, options?.horizonDays ?? 60));
   const actor = options?.actor || 'system:pricing-run';
   const now = new Date();
   const todayStr = toDateStr(now);
@@ -72,7 +72,7 @@ export async function runPricingEngine(options?: {
   });
 
   try {
-    const [properties, holidays, snapshots, reservations, blockedDates, analytics, lastBackfill, mlSuite, holidayImpact, relLinks] =
+    const [properties, holidays, localEvents, snapshots, reservations, blockedDates, analytics, lastBackfill, mlSuite, holidayImpact, relLinks] =
       await Promise.all([
         db.property.findMany({
           where: scopedIds
@@ -82,6 +82,13 @@ export async function runPricingEngine(options?: {
           orderBy: { name: 'asc' },
         }),
         db.ukBankHoliday.findMany(),
+        db.localEvent.findMany({
+          where: {
+            source: { not: 'uk_bank_holiday' },
+            endAt: { gte: now },
+            startAt: { lte: horizonEnd },
+          },
+        }),
         db.dailyRateSnapshot.findMany({
           where: {
             stayDate: { gte: todayStr, lte: toDateStr(horizonEnd) },
@@ -149,6 +156,23 @@ export async function runPricingEngine(options?: {
     }
 
     const holidayMap = new Map(holidays.map((h) => [h.date, h.title]));
+    const localEventByCityDate = new Map<string, { name: string; multiplier: number }>();
+    for (const ev of localEvents) {
+      const cityKey = (ev.city || 'Cardiff').toLowerCase();
+      let dates: string[] = [];
+      try {
+        dates = JSON.parse(ev.affectedNightsJson || '[]') as string[];
+      } catch {}
+      if (dates.length === 0) dates = [toDateStr(ev.startAt)];
+      const mult = ev.ticketSignal === 'SoldOut' ? 1.18 : 1.0 + Math.min(0.14, ev.sourceConfidence * 0.12);
+      for (const ds of dates) {
+        const key = `${cityKey}::${ds}`;
+        const existing = localEventByCityDate.get(key);
+        if (!existing || mult > existing.multiplier) {
+          localEventByCityDate.set(key, { name: ev.name, multiplier: Number(mult.toFixed(2)) });
+        }
+      }
+    }
     const occupiedMap = expandOccupiedDates(reservations, blockedDates);
 
     // Prefer pms_override over smoobu_calendar for currentKnownRate
@@ -182,15 +206,72 @@ export async function runPricingEngine(options?: {
       } catch {}
 
       const occDates = occupiedMap.get(property.id);
+      const propStat = analytics.byProperty.find((bp) => bp.id === property.id);
+      const propNext30OccPct = propStat ? Math.round((propStat.next30OccupiedNights / 30) * 100) : analytics.next30DaysOccupancyPct;
+      const blendedOccPct = Math.round(propNext30OccPct * 0.7 + analytics.next30DaysOccupancyPct * 0.3);
+      const cityKey = (property.city || 'Cardiff').toLowerCase();
+
+      const hasTrainedMl = Boolean(
+        mlSuite.adrModels?.length ||
+          mlSuite.cancelModels?.length ||
+          mlSuite.occModels?.length ||
+          mlSuite.adrModel ||
+          mlSuite.cancelModel ||
+          mlSuite.occModel
+      );
 
       for (let i = 0; i < horizonDays; i++) {
         const stayDt = new Date(now.getTime() + i * 86400000);
         const stayDate = toDateStr(stayDt);
-        if (protectedRecSet.has(`${property.id}::${stayDate}`)) {
-          continue; // Never silently overwrite manual overrides, approved, or published recommendations
-        }
         const isOccupiedOrBlocked = occDates?.has(stayDate) ?? false;
         const currentKnownRate = knownRateMap.get(`${property.id}::${stayDate}`) ?? null;
+        const holidayTitle = holidayMap.get(stayDate) ?? null;
+        const localEv = localEventByCityDate.get(`${cityKey}::${stayDate}`) ?? null;
+        const eventLiftPct =
+          (holidayTitle || localEv) && holidayImpact
+            ? holidayImpact.recommendedMaxUpliftPct
+            : localEv
+            ? Math.round((localEv.multiplier - 1) * 100)
+            : 0;
+
+        const shadow = hasTrainedMl
+          ? optimiseRateConstrained({
+              baseRate: property.baseRate,
+              bedrooms: property.bedrooms,
+              stayDate,
+              minFloorRate,
+              maxCeilingRate,
+              maxDailyChangePct,
+              currentKnownRate,
+              roundingStep,
+              daysUntilStay: i,
+              isBankHoliday: Boolean(holidayTitle || localEv),
+              histPropertyOccPct: propNext30OccPct,
+              eventImpactLiftPct: eventLiftPct,
+              attractionScore: attractionScoreMap.get(property.id) ?? 0.35,
+              suite: mlSuite,
+            })
+          : null;
+
+        if (protectedRecSet.has(`${property.id}::${stayDate}`)) {
+          // Refresh ML shadow insights without mutating approved/published rates or lifecycle state
+          if (shadow) {
+            upserts.push(
+              db.pricingRecommendation.update({
+                where: { propertyId_stayDate: { propertyId: property.id, stayDate } },
+                data: {
+                  shadowModelRate: shadow.shadowRate,
+                  mlBookingProb: shadow.predictedBookingProb,
+                  mlCancelProb: shadow.predictedCancelProb,
+                  mlExpectedRevenue: shadow.expectedNetRevenue,
+                  mlEventImpactLiftPct: eventLiftPct,
+                  mlModelVersion: mlSuite.versionTag,
+                },
+              })
+            );
+          }
+          continue;
+        }
 
         const out = calculateNightlyRecommendation({
           propertyId: property.id,
@@ -210,7 +291,10 @@ export async function runPricingEngine(options?: {
           isOccupiedOrBlocked,
           daysUntilStay: i,
           portfolioOccupancyNext30Pct: analytics.next30DaysOccupancyPct,
-          holidayTitle: holidayMap.get(stayDate) ?? null,
+          propertyOccupancyNext30Pct: blendedOccPct,
+          holidayTitle,
+          localEventTitle: localEv?.name ?? null,
+          localEventMultiplier: localEv?.multiplier ?? null,
           lastIngestionAt,
           now,
         });
@@ -228,38 +312,6 @@ export async function runPricingEngine(options?: {
           out.confidenceScore >= (policy?.minConfidenceThreshold ?? 0.75) &&
           changePct <= (policy?.autoApproveMaxChangePct ?? 10) &&
           !manualOverrides[stayDate];
-
-        const hasTrainedMl = Boolean(
-          mlSuite.adrModels?.length ||
-            mlSuite.cancelModels?.length ||
-            mlSuite.occModels?.length ||
-            mlSuite.adrModel ||
-            mlSuite.cancelModel ||
-            mlSuite.occModel
-        );
-        const propStat = analytics.byProperty.find((bp) => bp.id === property.id);
-        const histOccPct = propStat ? Math.round((propStat.next30OccupiedNights / 30) * 100) : analytics.next30DaysOccupancyPct;
-        const holidayTitle = holidayMap.get(stayDate) ?? null;
-        const eventLiftPct = holidayTitle && holidayImpact ? holidayImpact.recommendedMaxUpliftPct : 0;
-
-        const shadow = hasTrainedMl
-          ? optimiseRateConstrained({
-              baseRate: property.baseRate,
-              bedrooms: property.bedrooms,
-              stayDate,
-              minFloorRate,
-              maxCeilingRate,
-              maxDailyChangePct,
-              currentKnownRate,
-              roundingStep,
-              daysUntilStay: i,
-              isBankHoliday: Boolean(holidayTitle),
-              histPropertyOccPct: histOccPct,
-              eventImpactLiftPct: eventLiftPct,
-              attractionScore: attractionScoreMap.get(property.id) ?? 0.35,
-              suite: mlSuite,
-            })
-          : null;
 
         upserts.push(
           db.pricingRecommendation.upsert({

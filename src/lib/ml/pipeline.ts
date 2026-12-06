@@ -270,7 +270,13 @@ export function optimiseRateConstrained(params: {
 
   let low = params.minFloorRate;
   let high = params.maxCeilingRate;
-  if (params.currentKnownRate && params.currentKnownRate > 0 && params.maxDailyChangePct > 0) {
+  const knownIsSane = Boolean(
+    params.currentKnownRate &&
+      params.currentKnownRate >= params.minFloorRate &&
+      params.currentKnownRate <= params.maxCeilingRate &&
+      params.currentKnownRate <= params.baseRate * 3
+  );
+  if (knownIsSane && params.currentKnownRate && params.maxDailyChangePct > 0) {
     low = Math.max(low, params.currentKnownRate * Math.max(0.1, 1 - params.maxDailyChangePct / 100));
     high = Math.min(high, params.currentKnownRate * (1 + params.maxDailyChangePct / 100));
   }
@@ -1108,6 +1114,10 @@ export async function trainAndBacktestAllModels(options?: {
     },
   });
 
+  const nonHolidayLocalEvents = await db.localEvent.count({
+    where: { source: { not: 'uk_bank_holiday' } },
+  });
+
   return {
     versionStamp,
     models: {
@@ -1132,7 +1142,12 @@ export async function trainAndBacktestAllModels(options?: {
       holidayAdrLiftPct: adrLiftPct,
       holidayOccLiftPctPoints: occLiftPct,
       recommendedMaxUpliftPct,
-      localEventEvidence: 'InsufficientData',
+      localEventEvidence:
+        nonHolidayLocalEvents >= 10
+          ? 'Empirical'
+          : nonHolidayLocalEvents > 0
+          ? 'Partial'
+          : 'InsufficientData',
     },
   };
 }

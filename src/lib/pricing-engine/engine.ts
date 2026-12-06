@@ -22,7 +22,10 @@ export interface PricingEngineInputs {
   isOccupiedOrBlocked: boolean;
   daysUntilStay: number;
   portfolioOccupancyNext30Pct: number; // 0..100
+  propertyOccupancyNext30Pct?: number | null; // 0..100
   holidayTitle?: string | null;
+  localEventTitle?: string | null;
+  localEventMultiplier?: number | null;
   lastIngestionAt?: Date | null;
   now?: Date;
 }
@@ -170,19 +173,20 @@ export function calculateNightlyRecommendation(input: PricingEngineInputs): Pric
   const seasonality =
     month >= 6 && month <= 8 ? 1.12 : month === 12 ? 1.08 : month <= 2 ? 0.92 : 1.0;
 
-  // F_d: Day-of-week factor (Friday/Saturday use configured weekendRate ratio or multiplier)
+  // F_d: Day-of-week factor (Friday/Saturday use configured weekendRate ratio or multiplier, capped to prevent extreme compounding)
   let dayOfWeek = 1.0;
   if (dow === 5 || dow === 6) {
-    dayOfWeek =
+    const rawDow =
       input.weekendRate && input.weekendRate > 0
         ? Number((input.weekendRate / input.baseRate).toFixed(3))
         : input.weekendMultiplier;
+    dayOfWeek = Math.min(1.45, Math.max(0.85, rawDow));
   } else if (dow === 0) {
     dayOfWeek = 1.03;
   }
 
-  // F_o: Occupancy/demand pace factor (uncalibrated V1 curve)
-  const occ = input.portfolioOccupancyNext30Pct;
+  // F_o: Occupancy/demand pace factor (prefers property-level pace when provided)
+  const occ = input.propertyOccupancyNext30Pct ?? input.portfolioOccupancyNext30Pct;
   const occupancy = occ >= 75 ? 1.12 : occ >= 55 ? 1.05 : occ <= 25 ? 0.94 : 1.0;
 
   // F_l: Lead-time factor (moderate last-minute softening, far-out protection)
@@ -195,14 +199,21 @@ export function calculateNightlyRecommendation(input: PricingEngineInputs): Pric
       ? 1.06
       : 1.0;
 
-  // F_e: UK Bank Holiday calendar adjustment (not a causal claim)
-  const event = input.holidayTitle ? 1.12 : 1.0;
+  // F_e: Bank Holiday or proximity-matched Local Event adjustment
+  const event = input.holidayTitle
+    ? 1.12
+    : input.localEventTitle
+    ? Math.min(1.22, Math.max(1.04, input.localEventMultiplier ?? 1.1))
+    : 1.0;
 
   // F_m: Market adjustment neutral (1.0) in V1 until external market provider is connected
   const market = 1.0;
 
-  const rawCalculated =
-    input.baseRate * seasonality * dayOfWeek * occupancy * leadTime * event * market;
+  const combinedMult = Math.min(
+    1.65,
+    Math.max(0.7, seasonality * dayOfWeek * occupancy * leadTime * event * market)
+  );
+  const rawCalculated = input.baseRate * combinedMult;
   const calculatedRate = Number(rawCalculated.toFixed(2));
 
   // Precedence 3: Hard floor & ceiling
@@ -210,8 +221,14 @@ export function calculateNightlyRecommendation(input: PricingEngineInputs): Pric
   if (constrained < rawCalculated) constraintsApplied.push('CEILING_CLAMP');
   if (constrained > rawCalculated) constraintsApplied.push('FLOOR_CLAMP');
 
-  // Max daily change bound vs current known rate (when known)
-  if (input.currentKnownRate && input.currentKnownRate > 0 && input.maxDailyChangePct > 0) {
+  // Max daily change bound vs current known rate (only when known rate is sane and not a multi-night/blocker outlier)
+  const knownIsSane = Boolean(
+    input.currentKnownRate &&
+      input.currentKnownRate >= input.minFloorRate &&
+      input.currentKnownRate <= input.maxCeilingRate &&
+      input.currentKnownRate <= input.baseRate * 3
+  );
+  if (knownIsSane && input.currentKnownRate && input.maxDailyChangePct > 0) {
     const maxUp = input.currentKnownRate * (1 + input.maxDailyChangePct / 100);
     const maxDown = input.currentKnownRate * Math.max(0.1, 1 - input.maxDailyChangePct / 100);
     if (constrained > maxUp) {
@@ -223,6 +240,8 @@ export function calculateNightlyRecommendation(input: PricingEngineInputs): Pric
     }
     // Re-enforce hard floor/ceiling after change bound
     constrained = Math.min(input.maxCeilingRate, Math.max(input.minFloorRate, constrained));
+  } else if (input.currentKnownRate && input.currentKnownRate > 0 && !knownIsSane) {
+    constraintsApplied.push('OUTLIER_KNOWN_RATE_IGNORED');
   }
 
   const recommendedRate = roundToStep(constrained, input.roundingStep);
@@ -230,9 +249,10 @@ export function calculateNightlyRecommendation(input: PricingEngineInputs): Pric
   const reasons: string[] = [`Base £${input.baseRate}`];
   if (seasonality !== 1) reasons.push(`Season ${seasonality.toFixed(2)}x`);
   if (dayOfWeek !== 1) reasons.push(`Day-of-week ${dayOfWeek.toFixed(2)}x`);
-  if (occupancy !== 1) reasons.push(`Portfolio pace ${occupancy.toFixed(2)}x (${Math.round(occ)}% 30d occ)`);
+  if (occupancy !== 1) reasons.push(`Pace ${occupancy.toFixed(2)}x (${Math.round(occ)}% 30d occ)`);
   if (leadTime !== 1) reasons.push(`Lead time ${leadTime.toFixed(2)}x (${input.daysUntilStay}d)`);
   if (input.holidayTitle) reasons.push(`UK Bank Holiday (${input.holidayTitle}) ${event.toFixed(2)}x`);
+  else if (input.localEventTitle) reasons.push(`Local Event (${input.localEventTitle}) ${event.toFixed(2)}x`);
   if (constraintsApplied.length > 0) reasons.push(`Constraints: ${constraintsApplied.join(', ')}`);
 
   return {
@@ -243,7 +263,10 @@ export function calculateNightlyRecommendation(input: PricingEngineInputs): Pric
     calculatedRate,
     recommendedRate,
     currentKnownRate: input.currentKnownRate ?? null,
-    minStay: input.holidayTitle ? Math.max(input.defaultMinStay, 2) : input.defaultMinStay,
+    minStay:
+      input.holidayTitle || input.localEventTitle
+        ? Math.max(input.defaultMinStay, 2)
+        : input.defaultMinStay,
     factors: {
       seasonality,
       dayOfWeek,

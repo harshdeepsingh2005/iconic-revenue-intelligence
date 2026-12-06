@@ -113,6 +113,23 @@ describe('Deterministic V1 Pricing Engine', () => {
     expect(run1.factors.event).toBeGreaterThan(1);
   });
 
+  it('ignores outlier currentKnownRate blocker values and applies localEventTitle uplift', () => {
+    const res = calculateNightlyRecommendation(
+      baseInput({
+        baseRate: 120,
+        currentKnownRate: 3900,
+        minFloorRate: 70,
+        maxCeilingRate: 300,
+        localEventTitle: 'Principality Stadium Concert',
+      })
+    );
+    expect(res.eligible).toBe(true);
+    expect(res.constraintsApplied).toContain('OUTLIER_KNOWN_RATE_IGNORED');
+    expect(res.recommendedRate).toBeLessThan(200);
+    expect(res.factors.event).toBeGreaterThan(1);
+    expect(res.minStay).toBeGreaterThanOrEqual(2);
+  });
+
   it('verifies HMAC-SHA256 PMS webhook signatures safely', () => {
     const secret = 'pms-webhook-secret-123';
     const body = JSON.stringify({ event: 'rates.updated' });

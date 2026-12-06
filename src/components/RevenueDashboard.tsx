@@ -311,13 +311,13 @@ export function RevenueDashboard() {
   }, [loadData]);
 
   const handleRunEngine = async () => {
-    setBusyMessage('Running deterministic V1 pricing engine (30-day horizon)...');
+    setBusyMessage('Running pricing engine & ML shadow models (60-day horizon)...');
     try {
       const res = await fetch('/api/pricing/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          horizonDays: 30,
+          horizonDays: 60,
           ...(selectedPropertyId !== 'ALL' ? { propertyId: selectedPropertyId } : {}),
         }),
       });

@@ -190,6 +190,29 @@ export async function syncLocalAttractionsAndBankHolidayEvents(organisationId = 
     });
   }
 
+  // Refresh official England & Wales bank holidays from GOV.UK (free, keyless)
+  try {
+    const govRes = await fetch('https://www.gov.uk/bank-holidays.json', {
+      signal: AbortSignal.timeout(6000),
+    });
+    if (govRes.ok) {
+      const govJson = (await govRes.json()) as {
+        'england-and-wales'?: { events?: Array<{ title: string; date: string }> };
+      };
+      const ewEvents = govJson['england-and-wales']?.events || [];
+      for (const ev of ewEvents) {
+        if (!ev.date || !ev.title) continue;
+        await db.ukBankHoliday.upsert({
+          where: { date: ev.date },
+          create: { date: ev.date, title: ev.title },
+          update: { title: ev.title },
+        });
+      }
+    }
+  } catch {
+    // Preserve cached UkBankHoliday table on transient network error
+  }
+
   const holidays = await db.ukBankHoliday.findMany();
   for (const h of holidays) {
     const startAt = new Date(`${h.date}T00:00:00.000Z`);

@@ -1,4 +1,5 @@
 import { db } from '@/lib/db';
+import { fetchOpenMeteoDailyForecast } from './live-demand';
 
 function toDateStr(d: Date): string {
   return d.toISOString().slice(0, 10);
@@ -127,13 +128,19 @@ export async function buildPropertyDateFeatures(options: {
     blockedSet.set(b.propertyId, set);
   }
 
-  const hasWeatherCred = Boolean(process.env.OPENWEATHER_API_KEY);
+  const [cardiffWeather, londonWeather] = await Promise.all([
+    fetchOpenMeteoDailyForecast('Cardiff'),
+    fetchOpenMeteoDailyForecast('London'),
+  ]);
   const hasMarketCred = Boolean(process.env.MARKET_DATA_API_KEY);
 
   let upserted = 0;
   let missingCoordsCount = 0;
 
   for (const prop of properties) {
+    const cityWeather = (prop.city || 'Cardiff').toLowerCase().includes('london')
+      ? londonWeather
+      : cardiffWeather;
     if (prop.coordinateStatus !== 'Verified') missingCoordsCount++;
     const propRes = reservations.filter((r) => r.propertyId === prop.id);
 
@@ -229,10 +236,11 @@ export async function buildPropertyDateFeatures(options: {
         }
       }
 
+      const hasWeatherForDate = cityWeather.has(stayDate);
       const missingFields: string[] = [];
       if (prop.coordinateStatus !== 'Verified') missingFields.push('property_coordinates');
       if (!hasMarketCred) missingFields.push('competitor_rates');
-      if (!hasWeatherCred) missingFields.push('weather_forecast');
+      if (!hasWeatherForDate) missingFields.push('weather_forecast');
       const currentKnownRate = knownRateMap.get(`${prop.id}::${stayDate}`) ?? null;
       if (currentKnownRate === null) missingFields.push('current_known_rate');
 
@@ -265,7 +273,7 @@ export async function buildPropertyDateFeatures(options: {
         nearestEventTravelMin,
         attractionScore: propertyAttractionScore.get(prop.id) || 0,
         competitorSignalStatus: hasMarketCred ? 'Active' : 'Missing',
-        weatherSignalStatus: hasWeatherCred ? 'Active' : 'Missing',
+        weatherSignalStatus: hasWeatherForDate ? 'Active' : 'Missing',
         missingFieldsJson: JSON.stringify(missingFields),
       };
 

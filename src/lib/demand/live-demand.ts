@@ -158,12 +158,12 @@ export function getExternalSignalReadiness(): ExternalProviderStatus[] {
         : 'Using labelled haversine_proxy travel-time fallback until API key & verified property coords are supplied.',
     },
     {
-      provider: 'Weather Observations / Forecast',
+      provider: 'Open-Meteo Weather Forecast (Keyless)',
       category: 'Calendar & Environment',
-      configured: Boolean(process.env.OPENWEATHER_API_KEY),
-      envVar: 'OPENWEATHER_API_KEY',
-      status: process.env.OPENWEATHER_API_KEY ? 'Active' : 'MissingCredential',
-      note: 'Weather features flagged Missing until weather provider credentials are supplied.',
+      configured: true,
+      envVar: 'NONE (Public Open-Meteo API)',
+      status: 'Active',
+      note: 'Free keyless 16-day daily forecast (max temp, precipitation, WMO code) active for Cardiff & London.',
     },
     {
       provider: 'Competitor Rates & Availability Feed',
@@ -174,6 +174,54 @@ export function getExternalSignalReadiness(): ExternalProviderStatus[] {
       note: 'Using internal 23-property peer benchmark only until licensed comp-set API is connected.',
     },
   ];
+}
+
+export interface OpenMeteoDay {
+  tempMaxC: number;
+  precipMm: number;
+  weatherCode: number;
+}
+
+/**
+ * Fetches free keyless 16-day daily weather forecast from Open-Meteo for Cardiff or London.
+ * Returns an empty Map gracefully if network is unavailable (e.g. offline tests).
+ */
+export async function fetchOpenMeteoDailyForecast(city: string): Promise<Map<string, OpenMeteoDay>> {
+  const out = new Map<string, OpenMeteoDay>();
+  const centroid = resolveCityCentroid(city) || { latitude: 51.4816, longitude: -3.1791 };
+  try {
+    const url = new URL('https://api.open-meteo.com/v1/forecast');
+    url.searchParams.set('latitude', String(centroid.latitude));
+    url.searchParams.set('longitude', String(centroid.longitude));
+    url.searchParams.set('daily', 'temperature_2m_max,precipitation_sum,weather_code');
+    url.searchParams.set('forecast_days', '16');
+    url.searchParams.set('timezone', 'Europe/London');
+
+    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(4000) });
+    if (!res.ok) return out;
+    const json = (await res.json()) as {
+      daily?: {
+        time?: string[];
+        temperature_2m_max?: number[];
+        precipitation_sum?: number[];
+        weather_code?: number[];
+      };
+    };
+    const times = json.daily?.time || [];
+    const temps = json.daily?.temperature_2m_max || [];
+    const precips = json.daily?.precipitation_sum || [];
+    const codes = json.daily?.weather_code || [];
+    for (let i = 0; i < times.length; i++) {
+      out.set(times[i], {
+        tempMaxC: Number(temps[i] ?? 12),
+        precipMm: Number(precips[i] ?? 0),
+        weatherCode: Number(codes[i] ?? 0),
+      });
+    }
+  } catch {
+    // Graceful empty fallback offline
+  }
+  return out;
 }
 
 export async function syncLocalAttractionsAndBankHolidayEvents(organisationId = 'org_iconic_spaces') {

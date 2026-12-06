@@ -1,5 +1,4 @@
 import { db } from '@/lib/db';
-import { getPortfolioAnalytics } from '@/lib/analytics/portfolio';
 import { loadActiveMlSuite, optimiseRateConstrained } from '@/lib/ml/pipeline';
 import { calculateNightlyRecommendation, RULE_SET_VERSION } from './engine';
 
@@ -72,7 +71,7 @@ export async function runPricingEngine(options?: {
   });
 
   try {
-    const [properties, holidays, localEvents, snapshots, reservations, blockedDates, analytics, lastBackfill, mlSuite, holidayImpact, relLinks] =
+    const [properties, holidays, localEvents, snapshots, reservations, blockedDates, lastBackfill, mlSuite, holidayImpact, relLinks] =
       await Promise.all([
         db.property.findMany({
           where: scopedIds
@@ -115,7 +114,6 @@ export async function runPricingEngine(options?: {
           },
           select: { propertyId: true, startDate: true, endDate: true },
         }),
-        getPortfolioAnalytics(organisationId),
         db.$queryRaw<Array<{ value: unknown }>>`SELECT value FROM SystemConfig WHERE key IN (${`lastBackfillAt:${organisationId}`}, 'lastBackfillAt') ORDER BY updatedAt DESC LIMIT 1`
           .then((rows) => {
             const v = rows[0]?.value;
@@ -175,6 +173,27 @@ export async function runPricingEngine(options?: {
     }
     const occupiedMap = expandOccupiedDates(reservations, blockedDates);
 
+    // Compute next-30-day occupancy directly from occupiedMap (avoids scanning all historical reservations)
+    const next30Dates: string[] = [];
+    for (let dIdx = 0; dIdx < 30; dIdx++) {
+      next30Dates.push(toDateStr(new Date(now.getTime() + dIdx * 86400000)));
+    }
+    let totalNext30Occ = 0;
+    const propNext30OccMap = new Map<string, number>();
+    for (const p of properties) {
+      const pOcc = occupiedMap.get(p.id);
+      let occCount = 0;
+      if (pOcc) {
+        for (const ds of next30Dates) {
+          if (pOcc.has(ds)) occCount++;
+        }
+      }
+      totalNext30Occ += occCount;
+      propNext30OccMap.set(p.id, Math.round((occCount / 30) * 100));
+    }
+    const portfolioNext30OccPct =
+      properties.length > 0 ? Math.round((totalNext30Occ / (properties.length * 30)) * 100) : 0;
+
     // Prefer pms_override over smoobu_calendar for currentKnownRate
     const knownRateMap = new Map<string, number>();
     for (const s of snapshots) {
@@ -206,9 +225,8 @@ export async function runPricingEngine(options?: {
       } catch {}
 
       const occDates = occupiedMap.get(property.id);
-      const propStat = analytics.byProperty.find((bp) => bp.id === property.id);
-      const propNext30OccPct = propStat ? Math.round((propStat.next30OccupiedNights / 30) * 100) : analytics.next30DaysOccupancyPct;
-      const blendedOccPct = Math.round(propNext30OccPct * 0.7 + analytics.next30DaysOccupancyPct * 0.3);
+      const propNext30OccPct = propNext30OccMap.get(property.id) ?? portfolioNext30OccPct;
+      const blendedOccPct = Math.round(propNext30OccPct * 0.7 + portfolioNext30OccPct * 0.3);
       const cityKey = (property.city || 'Cardiff').toLowerCase();
 
       const hasTrainedMl = Boolean(
@@ -290,7 +308,7 @@ export async function runPricingEngine(options?: {
           manualOverride: manualOverrides[stayDate] ?? null,
           isOccupiedOrBlocked,
           daysUntilStay: i,
-          portfolioOccupancyNext30Pct: analytics.next30DaysOccupancyPct,
+          portfolioOccupancyNext30Pct: portfolioNext30OccPct,
           propertyOccupancyNext30Pct: blendedOccPct,
           holidayTitle,
           localEventTitle: localEv?.name ?? null,

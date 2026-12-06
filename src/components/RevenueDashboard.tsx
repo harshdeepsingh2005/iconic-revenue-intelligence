@@ -200,6 +200,15 @@ interface OverviewPayload {
 const formatGbp = (n: number) =>
   new Intl.NumberFormat('en-GB', { style: 'currency', currency: 'GBP', maximumFractionDigits: 0 }).format(n);
 
+async function safeJson<T = Record<string, unknown>>(res: Response): Promise<T> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`Server returned HTTP ${res.status} (non-JSON response)`);
+  }
+}
+
 const NAV_GROUPS: Array<{
   heading: string;
   items: Array<{ id: NavId; label: string; icon: typeof LayoutDashboard }>;
@@ -286,8 +295,10 @@ export function RevenueDashboard() {
         { cache: 'no-store' }
       ),
     ]);
-    const ovJson = await ovRes.json();
-    const recJson = await recRes.json();
+    const [ovJson, recJson] = await Promise.all([
+      safeJson<{ success: boolean; data: OverviewPayload }>(ovRes),
+      safeJson<{ success: boolean; data: RecommendationRow[] }>(recRes),
+    ]);
     if (ovRes.status === 401 || recRes.status === 401) {
       setAuthRequired(true);
       setOverview(null);
@@ -312,12 +323,13 @@ export function RevenueDashboard() {
 
   const handleRunEngine = async () => {
     const allProps = overview?.properties || [];
+    const chunkSize = 3;
     const chunks: string[][] =
       selectedPropertyId !== 'ALL'
         ? [[selectedPropertyId]]
         : allProps.length > 0
-        ? Array.from({ length: Math.ceil(allProps.length / 5) }, (_, idx) =>
-            allProps.slice(idx * 5, idx * 5 + 5).map((p) => p.id)
+        ? Array.from({ length: Math.ceil(allProps.length / chunkSize) }, (_, idx) =>
+            allProps.slice(idx * chunkSize, idx * chunkSize + chunkSize).map((p) => p.id)
           )
         : [[]];
 
@@ -329,7 +341,7 @@ export function RevenueDashboard() {
         const chunk = chunks[i];
         if (chunks.length > 1) {
           setBusyMessage(
-            `Running pricing engine (${Math.min((i + 1) * 5, allProps.length)}/${allProps.length} properties, 60-day horizon)...`
+            `Running pricing engine (${Math.min((i + 1) * chunkSize, allProps.length)}/${allProps.length} properties, 60-day horizon)...`
           );
         }
         const res = await fetch('/api/pricing/run', {
@@ -344,13 +356,11 @@ export function RevenueDashboard() {
               : {}),
           }),
         });
-        const text = await res.text();
-        let json: { success?: boolean; error?: string; data?: { recommendationCount?: number; propertyCount?: number } };
-        try {
-          json = JSON.parse(text);
-        } catch {
-          throw new Error(`Server returned HTTP ${res.status}`);
-        }
+        const json = await safeJson<{
+          success?: boolean;
+          error?: string;
+          data?: { recommendationCount?: number; propertyCount?: number };
+        }>(res);
         if (!res.ok || !json.success) {
           throw new Error(json.error || `Run failed (HTTP ${res.status})`);
         }
@@ -377,7 +387,7 @@ export function RevenueDashboard() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const json = await res.json();
+      const json = await safeJson<{ success?: boolean; error?: string }>(res);
       if (!json.success) throw new Error(json.error);
       notify('ok', successText);
       setSelectedRecIds(new Set());
@@ -399,7 +409,7 @@ export function RevenueDashboard() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'emergency_pause', emergencyPause: next }),
       });
-      const json = await res.json();
+      const json = await safeJson<{ success?: boolean; error?: string }>(res);
       if (!json.success) throw new Error(json.error);
       notify('ok', next ? 'Emergency publishing pause ACTIVE.' : 'Emergency pause cleared.');
       await loadData();
@@ -418,7 +428,7 @@ export function RevenueDashboard() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'property_policy', propertyId, ...patch }),
       });
-      const json = await res.json();
+      const json = await safeJson<{ success?: boolean; error?: string }>(res);
       if (!json.success) throw new Error(json.error);
       notify('ok', 'Property pricing policy updated and audited.');
       await loadData();
@@ -433,9 +443,9 @@ export function RevenueDashboard() {
     setBusyMessage('Syncing live snapshot from Iconic PMS...');
     try {
       const res = await fetch('/api/integrations/sync-pms', { method: 'POST' });
-      const json = await res.json();
+      const json = await safeJson<{ success?: boolean; error?: string; data?: { propertiesSynced?: number } }>(res);
       if (!json.success) throw new Error(json.error);
-      notify('ok', `Synced ${json.data.propertiesSynced} properties from Iconic PMS.`);
+      notify('ok', `Synced ${json.data?.propertiesSynced ?? 0} properties from Iconic PMS.`);
       await loadData();
     } catch (e) {
       notify('err', e instanceof Error ? e.message : 'Live PMS sync unavailable');

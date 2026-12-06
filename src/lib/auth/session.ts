@@ -433,14 +433,37 @@ export function pruneRateLimitBuckets(now = Date.now()): number {
   return removed;
 }
 
+interface KvBinding {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+}
+
+function getRateLimitKv(): KvBinding | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getCloudflareContext } = require('@opennextjs/cloudflare');
+    const ctx = getCloudflareContext({ async: false });
+    if (ctx?.env?.RATE_LIMIT_KV) {
+      return ctx.env.RATE_LIMIT_KV as KvBinding;
+    }
+  } catch {
+    // Not running inside Cloudflare Worker
+  }
+  return null;
+}
+
 export function getRateLimiterHealth() {
   const redisConfigured = Boolean(
     process.env.UPSTASH_REDIS_REST_URL?.trim() && process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
   );
+  const kvConfigured = Boolean(getRateLimitKv());
   return {
     redisConfigured,
+    kvConfigured,
     mode: redisConfigured
       ? 'redis_fail_closed_in_prod'
+      : kvConfigured
+      ? 'cloudflare_kv_distributed'
       : process.env.NODE_ENV === 'production'
       ? 'memory_unconfigured_prod'
       : 'memory_dev',
@@ -464,7 +487,12 @@ export function checkRateLimit(key: string, maxRequests = 60, windowMs = 60000):
   return true;
 }
 
-export type RateLimitBackend = 'redis' | 'redis_unavailable' | 'memory' | 'memory_fallback';
+export type RateLimitBackend =
+  | 'redis'
+  | 'redis_unavailable'
+  | 'cloudflare_kv'
+  | 'memory'
+  | 'memory_fallback';
 
 /**
  * Shared rate limiter using Upstash Redis REST API when configured.
@@ -514,6 +542,21 @@ export async function checkRateLimitAsync(
       if (failClosed) {
         return { allowed: false, backend: 'redis_unavailable' };
       }
+      return { allowed: checkRateLimit(safeKey, maxRequests, windowMs), backend: 'memory_fallback' };
+    }
+  }
+
+  const kv = getRateLimitKv();
+  if (kv) {
+    try {
+      const bucketKey = `rl:${safeKey}:${Math.floor(Date.now() / windowMs)}`;
+      const currentRaw = await kv.get(bucketKey);
+      const nextCount = (currentRaw ? parseInt(currentRaw, 10) || 0 : 0) + 1;
+      await kv.put(bucketKey, String(nextCount), {
+        expirationTtl: Math.max(60, Math.ceil(windowMs / 1000)),
+      });
+      return { allowed: nextCount <= maxRequests, backend: 'cloudflare_kv' };
+    } catch {
       return { allowed: checkRateLimit(safeKey, maxRequests, windowMs), backend: 'memory_fallback' };
     }
   }

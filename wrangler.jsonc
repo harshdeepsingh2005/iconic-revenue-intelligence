@@ -22,6 +22,12 @@
       "database_id": "dfec10ba-bead-4312-a24d-76b96953b451"
     }
   ],
+  "kv_namespaces": [
+    {
+      "binding": "RATE_LIMIT_KV",
+      "id": "8b152f7d99af4064ad9c0e6c9602d718"
+    }
+  ],
   "routes": [
     {
       "pattern": "pricing.iconicspaces.co",

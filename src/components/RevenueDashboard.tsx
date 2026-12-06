@@ -311,21 +311,55 @@ export function RevenueDashboard() {
   }, [loadData]);
 
   const handleRunEngine = async () => {
+    const allProps = overview?.properties || [];
+    const chunks: string[][] =
+      selectedPropertyId !== 'ALL'
+        ? [[selectedPropertyId]]
+        : allProps.length > 0
+        ? Array.from({ length: Math.ceil(allProps.length / 5) }, (_, idx) =>
+            allProps.slice(idx * 5, idx * 5 + 5).map((p) => p.id)
+          )
+        : [[]];
+
     setBusyMessage('Running pricing engine & ML shadow models (60-day horizon)...');
     try {
-      const res = await fetch('/api/pricing/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          horizonDays: 60,
-          ...(selectedPropertyId !== 'ALL' ? { propertyId: selectedPropertyId } : {}),
-        }),
-      });
-      const json = await res.json();
-      if (!json.success) throw new Error(json.error);
+      let totalRecs = 0;
+      let totalProps = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        if (chunks.length > 1) {
+          setBusyMessage(
+            `Running pricing engine (${Math.min((i + 1) * 5, allProps.length)}/${allProps.length} properties, 60-day horizon)...`
+          );
+        }
+        const res = await fetch('/api/pricing/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            horizonDays: 60,
+            ...(chunk.length === 1
+              ? { propertyId: chunk[0] }
+              : chunk.length > 1
+              ? { propertyIds: chunk }
+              : {}),
+          }),
+        });
+        const text = await res.text();
+        let json: { success?: boolean; error?: string; data?: { recommendationCount?: number; propertyCount?: number } };
+        try {
+          json = JSON.parse(text);
+        } catch {
+          throw new Error(`Server returned HTTP ${res.status}`);
+        }
+        if (!res.ok || !json.success) {
+          throw new Error(json.error || `Run failed (HTTP ${res.status})`);
+        }
+        totalRecs += json.data?.recommendationCount ?? 0;
+        totalProps += json.data?.propertyCount ?? chunk.length;
+      }
       notify(
         'ok',
-        `Generated ${json.data.recommendationCount} recommendations across ${json.data.propertyCount} properties.`
+        `Generated ${totalRecs} recommendations across ${totalProps} properties (60-day horizon).`
       );
       await loadData();
     } catch (e) {

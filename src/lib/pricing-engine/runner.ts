@@ -378,8 +378,8 @@ export async function runPricingEngine(options?: {
       }
     }
 
-    for (let i = 0; i < upserts.length; i += 200) {
-      await db.$transaction(upserts.slice(i, i + 200));
+    for (let i = 0; i < upserts.length; i += 40) {
+      await db.$transaction(upserts.slice(i, i + 40));
     }
 
     const completed = await db.pricingRun.update({
